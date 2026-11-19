@@ -34,7 +34,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: hgxz
+          images:  ${{ secrets.DOCKER_USERNAME }}/hgxz
           tags: |
             type=raw,value=latest
 
