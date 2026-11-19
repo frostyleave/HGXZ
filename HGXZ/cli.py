@@ -1,22 +1,29 @@
 from __future__ import annotations
 
-from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
 import argparse
 import json
 import logging
 import logging.handlers
 import os
+import re
 import threading
 import time
-import re
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError
 
-from .core import (Episode, build_episode_filename, parse_category_panel,
-                   parse_detail_html, sanitize_filename, write_episode_nfo,
-                   write_tvshow_nfo)
-from .download import download_hls, probe_media, validate_media
+from .core import (
+    Episode,
+    build_episode_filename,
+    parse_category_panel,
+    parse_detail_html,
+    sanitize_filename,
+    write_episode_nfo,
+    write_tvshow_nfo,
+)
 from .cover import valid_cover, write_cover
+from .download import download_hls, probe_media, validate_media
 from .site import HuangguoClient
 from .state import StateDB
 
@@ -42,6 +49,9 @@ class Archiver:
         self.recheck_days = float(config['download'].get('recheck_days', 7))
         self.failure_cooldown_hours = float(config['download'].get('failure_cooldown_hours', 24))
         self.episode_timeout = float(config['download'].get('episode_timeout', 1800))
+        LOG.info('媒体目录: %s', self.root)
+        LOG.info('状态库: %s', config['state']['database'])
+        LOG.info('站点: %s', ', '.join(self.client.base_urls))
 
     def close(self):
         self.state.close()
@@ -50,20 +60,36 @@ class Archiver:
         seen: set[int] = set()
         out: list[tuple[int, dict]] = []
         for category in self.config['site']['categories']:
+            LOG.info('开始抓取分类列表: %s (%s)', category['name'], category['path'])
             page = 1
             category_ids: list[int] = []
             known_total: int | None = None
             while page <= self.MAX_CATEGORY_PAGES:
                 path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
-                html = self.client.get_text(path)
-                ids, page_total = parse_category_panel(html)
+                try:
+                    html = self.client.get_text(path)
+                except HTTPError as exc:
+                    # The site returns 404 for pages past the last one. Treat
+                    # that as the end of pagination instead of failing the
+                    # whole sync (which left the state DB empty).
+                    if exc.code == 404 and page > 1:
+                        LOG.info('category=%s page %d not found, stopping pagination',
+                                 category['name'], page)
+                        break
+                    raise
+                ids, page_total, has_next = parse_category_panel(html)
+                LOG.info('分类=%s 第 %d 页: 解析出 %d 部', category['name'], page, len(ids))
                 if page_total is not None:
                     known_total = page_total
                 fresh = [i for i in ids if i not in category_ids]
                 category_ids.extend(fresh)
                 if not fresh:
-                    # Last page reached, or the site ignored our page number
-                    # and re-served the same content; stop either way.
+                    # The site ignored our page number and re-served the same
+                    # content; stop to avoid looping forever.
+                    break
+                if has_next is False:
+                    LOG.info('category=%s page %d is the last page, stopping pagination',
+                             category['name'], page)
                     break
                 if known_total is not None and len(category_ids) >= known_total:
                     break
@@ -121,6 +147,7 @@ class Archiver:
                 if not url:
                     continue
                 write_cover(self.client.get_bytes(url), poster)
+                LOG.info('album=%s 封面已保存 (%s)', album.id, source)
                 return
             except Exception as exc:
                 LOG.warning('album=%s cover via %s failed: %s',
@@ -155,8 +182,12 @@ class Archiver:
                    metadata_only: bool = False,
                    max_episodes: int | None = None,
                    force: bool = False) -> dict:
+        LOG.info('album=%s 抓取详情页 /video/%s/', album_id, album_id)
         html = self.client.get_text(f'/video/{album_id}/')
         album = parse_detail_html(album_id, category['name'], html)
+        LOG.info('album=%s [%s] 分类=%s, 共 %d 集, %s',
+                 album.id, album.title, album.category, album.episode_count,
+                 '已完结' if album.ended else '连载中')
         cat_match = next((c for c in self.config['site']['categories'] if c['name'] == album.category), None)
         if cat_match:
             category = cat_match
@@ -167,6 +198,7 @@ class Archiver:
                     'expected_category': category['name'],
                     'actual_category': album.category}
         album_dir = self._album_dir(album, category)
+        LOG.debug('album=%s 目录: %s', album.id, album_dir)
         self.state.upsert_album(album.id, album.category, album.title,
                                 album.episode_count, album.ended,
                                 str(album_dir))
@@ -175,12 +207,17 @@ class Archiver:
         write_tvshow_nfo(album_dir / 'tvshow.nfo', album)
         poster = album_dir / 'poster.jpg'
         if not valid_cover(poster):
+            LOG.info('album=%s 封面缺失，开始获取', album.id)
             self._sync_cover(album, poster)
+        else:
+            LOG.debug('album=%s 封面已存在，跳过', album.id)
         limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
         done = 0
         failed_episodes: list[int] = []
         pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album.id, n)]
-        if pending and not metadata_only:
+        if metadata_only:
+            LOG.info('album=%s [%s] 仅更新元数据 (%d 集)', album.id, album.title, limit)
+        elif pending:
             LOG.info('album=%s [%s] 开始同步: 待下载 %d/%d 集', album.id, album.title, len(pending), limit)
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
@@ -196,6 +233,7 @@ class Archiver:
                 if not recorded.with_suffix('.nfo').exists():
                     write_episode_nfo(recorded.with_suffix('.nfo'), album, ep)
                 done += 1
+                LOG.debug('album=%s ep=%s 已下载，跳过 (%s)', album.id, number, recorded.name)
                 continue
             # A rename on the site must not trigger a re-download of episodes
             # that are already sitting in this folder under the old name.
@@ -205,6 +243,8 @@ class Archiver:
                 if video.exists():
                     existing = video
             if existing is not None:
+                LOG.info('album=%s ep=%s 发现已有文件，校验中: %s',
+                         album.id, number, existing.name)
                 try:
                     info = probe_media(existing)
                     if validate_media(info, self.minimum_duration):
@@ -213,9 +253,14 @@ class Archiver:
                         if not existing.with_suffix('.nfo').exists():
                             write_episode_nfo(existing.with_suffix('.nfo'), album, ep)
                         done += 1
+                        LOG.info('album=%s ep=%s 已有文件有效，跳过下载 (%.0f 秒)',
+                                 album.id, number, info.get('duration', 0))
                         continue
-                except Exception:
-                    pass
+                    LOG.warning('album=%s ep=%s 已有文件时长/轨道无效，将重新下载: %s',
+                                album.id, number, info)
+                except Exception as exc:
+                    LOG.warning('album=%s ep=%s 已有文件探测失败，将重新下载: %s',
+                                album.id, number, exc)
             if not force:
                 failed_at = self.state.episode_failed_at(album.id, number)
                 if failed_at:
@@ -224,7 +269,9 @@ class Archiver:
                     except ValueError:
                         age = None
                     if age is not None and age.total_seconds() < self.failure_cooldown_hours * 3600:
-                        LOG.info('album=%s ep=%s in cooldown, skipping', album.id, number)
+                        remaining_hours = (self.failure_cooldown_hours * 3600 - age.total_seconds()) / 3600
+                        LOG.info('album=%s ep=%s 失败冷却中（剩余 %.1f 小时），跳过',
+                                 album.id, number, remaining_hours)
                         continue
             LOG.info('album=%s [%s] 第 %d/%d 集 开始下载...', album.id, album.title, number, limit)
             last = None
@@ -256,7 +303,10 @@ class Archiver:
                                   album.id, number, exc)
                         break
                     if attempt < self.retries:
-                        time.sleep([5, 15, 30][min(attempt - 1, 2)])
+                        delay = [5, 15, 30][min(attempt - 1, 2)]
+                        LOG.info('album=%s ep=%s 将在 %d 秒后重试 (%d/%d)',
+                                 album.id, number, delay, attempt + 1, self.retries)
+                        time.sleep(delay)
             if not succeeded:
                 # Recorded even for permanent failures so the cooldown applies,
                 # the WebUI shows the episode as failed, and later syncs do not
@@ -287,9 +337,13 @@ class Archiver:
         results = []
         failures = 0
         skipped_complete = 0
-        for album_id, category in found:
+        LOG.info('同步开始: 共 %d 部待处理 (metadata_only=%s)',
+                 len(found), metadata_only)
+        for index, (album_id, category) in enumerate(found, 1):
+            LOG.info('处理进度 %d/%d: album=%s', index, len(found), album_id)
             if not force and self._complete_and_fresh(album_id):
                 skipped_complete += 1
+                LOG.info('album=%s 已完成且 %d 天内复查过，跳过', album_id, self.recheck_days)
                 continue
             try:
                 result = self.sync_album(
@@ -312,10 +366,16 @@ def load_config(path: Path) -> dict:
 
 
 def run_daemon(config: dict, schedule: str, web_port: int = 8099) -> int:
-    from .web.app import (create_app, mark_sync_finished, release_sync,
-                          set_shared_state, try_acquire_sync)
-    from .web.log_handler import LogBuffer
     import uvicorn
+
+    from .web.app import (
+        create_app,
+        mark_sync_finished,
+        release_sync,
+        set_shared_state,
+        try_acquire_sync,
+    )
+    from .web.log_handler import LogBuffer
 
     log_buf = LogBuffer()
     formatter = logging.Formatter('%(asctime)s %(levelname)s %(message)s')
@@ -336,6 +396,7 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099) -> int:
     archiver = Archiver(config)
     archiver_ref = [archiver]
     set_shared_state(archiver.state, log_buf, archiver_ref)
+    LOG.info('常驻模式: 每日 %s 执行同步, WebUI 端口 %s', schedule, web_port)
 
     from .web.app import _sync_status
 
@@ -353,6 +414,7 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099) -> int:
                 LOG.warning('scheduled sync skipped: another sync is already running')
             else:
                 try:
+                    LOG.info('定时同步开始')
                     archiver.scan()
                     mark_sync_finished()
                 except Exception as exc:
@@ -401,7 +463,8 @@ def main() -> int:
                         help='WebUI 端口（默认 8099）')
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO,
+    log_level = os.environ.get('LOG_LEVEL', 'INFO').upper()
+    logging.basicConfig(level=getattr(logging, log_level, logging.INFO),
                         format='%(asctime)s %(levelname)s %(message)s')
     umask_val = os.environ.get('UMASK')
     if umask_val:
@@ -410,6 +473,10 @@ def main() -> int:
         except Exception as exc:
             logging.getLogger('HGXZ').warning('failed to set umask=%s: %s', umask_val, exc)
     config = load_config(Path(args.config))
+    LOG.info('配置已加载: %s', Path(args.config).resolve())
+    LOG.info('启动参数: metadata_only=%s only_id=%s max_albums=%s max_episodes=%s daemon=%s',
+             args.metadata_only, args.only_id, args.max_albums,
+             args.max_episodes, args.daemon)
 
     if args.daemon:
         return run_daemon(config, args.schedule, args.port)

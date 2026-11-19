@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 from html import unescape
 from io import BytesIO
 from pathlib import Path
-from xml.etree.ElementTree import Element, SubElement, ElementTree, indent
-import json
-import re
+from xml.etree.ElementTree import Element, ElementTree, SubElement, indent
 
 ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[huangguo-(\d+)\]$')
 
@@ -46,12 +46,43 @@ def build_episode_filename(album_title: str, episode_number: int, suffix: str = 
     return f"{sanitize_filename(album_title)}.S01E{episode_number:02d}{suffix}"
 
 
-def parse_category_panel(source: str) -> tuple[list[int], int | None]:
+def _pager_has_next(source: str) -> bool | None:
+    """Whether the category pager offers a next page; None when unknown.
+
+    A next page is an enabled ``<a>`` labelled 下一页 / rel="next". On the last
+    page the site renders that arrow as a disabled ``<button>``. If neither is
+    present, fall back to comparing the active page with ``data-pages``.
+    """
+    nav = re.search(r'<nav\b[^>]*class=["\'][^"\']*hg-pager[^"\']*["\'][^>]*>(.*?)</nav>',
+                    source, re.I | re.S)
+    if not nav:
+        return None
+    pager = nav.group(1)
+
+    for match in re.finditer(r'<(?:a|button)\b[^>]*>', pager, re.I):
+        tag = match.group(0)
+        if not re.search(r'title=["\']下一页["\']|rel=["\']next["\']', tag, re.I):
+            continue
+        if tag.lower().startswith('<a'):
+            return True
+        if re.search(r'\bdisabled\b', tag, re.I):
+            return False
+        return None
+
+    active = re.search(r'class=["\'][^"\']*\bis-active\b[^"\']*["\'][^>]*>\s*(\d+)', pager, re.I)
+    pages = re.search(r'data-pages=["\'](\d+)["\']', pager, re.I)
+    if active and pages:
+        return int(active.group(1)) < int(pages.group(1))
+    return None
+
+
+def parse_category_panel(source: str) -> tuple[list[int], int | None, bool | None]:
     """Extract album IDs and the declared total from the 'latest' channel panel.
 
     The attribute order inside the panel tag is not guaranteed, so the total is
     looked up within the matched tag rather than relying on a fixed order.
-    Returns ``total=None`` when the page does not declare one.
+    Returns ``total=None`` when the page does not declare one, and
+    ``has_next=None`` when the pager does not make the next page detectable.
     """
     panel_start = re.search(r'<[^>]+data-channel-panel=["\']latest["\'][^>]*>', source, re.I)
     if not panel_start:
@@ -83,7 +114,8 @@ def parse_category_panel(source: str) -> tuple[list[int], int | None]:
         if album_id not in seen:
             seen.add(album_id)
             result.append(album_id)
-    return result, total
+
+    return result, total, _pager_has_next(source)
 
 
 def _meta(source: str, key: str, attr: str = 'name') -> str:

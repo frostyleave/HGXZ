@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
 import os
 import subprocess
 import tempfile
+from pathlib import Path
 
 # Values encoded by the site's public browser crypto worker.
-_MEDIA_KEY = bytes(int(x) for x in "102_53_100_57_54_53_100_102_55_53_51_51_54_50_55_48".split('_'))
-_MEDIA_IV = bytes(int(x) for x in "57_55_98_54_48_51_57_52_97_98_99_50_102_98_101_49".split('_'))
+_MEDIA_KEY = bytes(int(x) for x in ["102", "53", "100", "57", "54", "53", "100", "102", "55", "53", "51", "51", "54", "50", "55", "48"])
+_MEDIA_IV = bytes(int(x) for x in ["57", "55", "98", "54", "48", "51", "57", "52", "97", "98", "99", "50", "102", "98", "101", "49"])
 
 
 def _strip_no_padding_fill(data: bytes) -> bytes:
