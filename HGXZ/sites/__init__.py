@@ -1,0 +1,21 @@
+from __future__ import annotations
+
+from .base import AlbumRef, Category, IAiShortVideoSite
+from .huangguo import HuangGuoAI
+from .hub51 import Hub51AI
+
+# Registry of available site adapters.  Every registered site runs on each
+# sync task; config.json no longer selects one.
+SITE_TYPES: dict[str, type[IAiShortVideoSite]] = {
+    'huangguo': HuangGuoAI,
+    '51hub': Hub51AI,
+}
+
+
+def create_sites() -> list[IAiShortVideoSite]:
+    """Instantiate every registered site adapter, in registry order."""
+    return [site_cls.from_config({}) for site_cls in SITE_TYPES.values()]
+
+
+__all__ = ['AlbumRef', 'Category', 'IAiShortVideoSite', 'HuangGuoAI',
+           'Hub51AI', 'SITE_TYPES', 'create_sites']

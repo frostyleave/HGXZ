@@ -15,9 +15,10 @@ EPISODE_RE = re.compile(r'\.S01E(\d+)\.\w+$', re.I)
 
 def scan_existing(root: Path, state: StateDB,
                   minimum_duration: float = 3.0,
-                  validate: bool = True) -> dict:
+                  validate: bool = True,
+                  site_name: str = '') -> dict:
     """Walk the media root, find previously downloaded videos by the
-    ``[huangguo-{id}]`` directory naming convention, and register them in the
+    ``[{site}-{id}]`` directory naming convention, and register them in the
     state database so subsequent syncs treat them as already downloaded."""
 
     result = {
@@ -32,6 +33,7 @@ def scan_existing(root: Path, state: StateDB,
         LOG.warning('media root does not exist: %s', root)
         return result
 
+    LOG.info('开始扫描媒体目录: %s', root)
     for category_dir in sorted(root.iterdir()):
         if not category_dir.is_dir() or category_dir.name.startswith('.'):
             continue
@@ -45,14 +47,15 @@ def scan_existing(root: Path, state: StateDB,
                 continue
 
             title = match.group(1).strip()
-            album_id = int(match.group(2))
+            dir_site = match.group(2) or site_name
+            album_id = int(match.group(3))
             result['albums_found'] += 1
 
             # Scanning the filesystem knows nothing about whether a show is
             # still airing, so an existing "ended" flag from a previous sync
             # must survive the scan -- otherwise every completed album gets
             # re-fetched on every sync forever.
-            existing = state.album_row(album_id)
+            existing = state.album_row(dir_site, album_id)
             ended = bool(existing['ended']) if existing else False
 
             season_dir = album_dir / 'Season 01'
@@ -71,23 +74,33 @@ def scan_existing(root: Path, state: StateDB,
 
             if not episodes:
                 LOG.debug('album=%s title=%s has no episode files', album_id, title)
-                state.upsert_album(album_id, category_name, title, 0, ended,
-                                   str(album_dir))
+                resolved = state.upsert_album(
+                    album_id, category_name, title, 0, ended,
+                    str(album_dir), site_name=dir_site)
+                if resolved is None:
+                    LOG.info('album=%s [%s] 与其他站点同名且非本站原创，跳过',
+                             album_id, title)
                 continue
 
             max_ep = max(ep_num for ep_num, _ in episodes)
-            state.upsert_album(album_id, category_name, title, max_ep, ended,
-                               str(album_dir))
+            resolved = state.upsert_album(
+                album_id, category_name, title, max_ep, ended,
+                str(album_dir), site_name=dir_site)
+            if resolved is None:
+                LOG.info('album=%s [%s] 与其他站点同名且非本站原创，跳过',
+                         album_id, title)
+                continue
+            album_pk = resolved[0]
 
             for ep_num, ep_path in episodes:
-                if state.episode_done(album_id, ep_num):
+                if state.episode_done(album_pk, ep_num):
                     result['episodes_valid'] += 1
                     # Databases written before size tracking existed report
                     # 0 bytes; backfill from the file itself, no re-probe.
-                    row = state.episode_row(album_id, ep_num)
+                    row = state.episode_row(album_pk, ep_num)
                     if row and not row['size_bytes']:
                         try:
-                            state.mark_episode(album_id, ep_num, row['path'], 'done',
+                            state.mark_episode(album_pk, ep_num, row['path'], 'done',
                                                ep_path.stat().st_size)
                         except OSError:
                             pass
@@ -96,11 +109,11 @@ def scan_existing(root: Path, state: StateDB,
                     try:
                         info = probe_media(ep_path)
                         if validate_media(info, minimum_duration):
-                            state.mark_episode(album_id, ep_num, str(ep_path), 'done',
+                            state.mark_episode(album_pk, ep_num, str(ep_path), 'done',
                                                info.get('size', 0))
                             result['episodes_valid'] += 1
                         else:
-                            state.mark_episode(album_id, ep_num, str(ep_path), 'failed')
+                            state.mark_episode(album_pk, ep_num, str(ep_path), 'failed')
                             result['episodes_invalid'] += 1
                             LOG.warning('invalid media: album=%s ep=%s info=%s',
                                         album_id, ep_num, info)
@@ -109,7 +122,7 @@ def scan_existing(root: Path, state: StateDB,
                         LOG.warning('probe error: album=%s ep=%s error=%s',
                                     album_id, ep_num, exc)
                 else:
-                    state.mark_episode(album_id, ep_num, str(ep_path), 'done',
+                    state.mark_episode(album_pk, ep_num, str(ep_path), 'done',
                                        ep_path.stat().st_size)
                     result['episodes_valid'] += 1
 

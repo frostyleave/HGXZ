@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
-from .site import display_url
+from .util import display_url
 
 LOG = logging.getLogger(__name__)
 
@@ -78,8 +78,9 @@ def validate_media(info: dict, minimum_duration: float = 3.0) -> bool:
     return bool(info.get('duration', 0) >= minimum_duration and info.get('video', 0) >= 1)
 
 
-def _fetch(url: str, referer: str, timeout: float) -> bytes:
-    req = Request(url, headers={'User-Agent': _HEADERS_UA, 'Referer': referer})
+def _fetch(url: str, referer: str, timeout: float,
+           user_agent: str = _HEADERS_UA) -> bytes:
+    req = Request(url, headers={'User-Agent': user_agent, 'Referer': referer})
     started = time.monotonic()
     with urlopen(req, timeout=timeout) as response:
         data = response.read()
@@ -140,12 +141,13 @@ def _parse_m3u8(text: str, playlist_url: str) -> dict:
     return {'segments': segments}
 
 
-def _resolve_media_playlist(url: str, referer: str, timeout: float) -> tuple[str, str]:
+def _resolve_media_playlist(url: str, referer: str, timeout: float,
+                            user_agent: str = _HEADERS_UA) -> tuple[str, str]:
     """Follow master playlists (multiple variants) down to a media playlist."""
     playlist_url = url
     for level in range(3):
         LOG.debug('获取 HLS 播放列表 (层级 %d): %s', level + 1, display_url(playlist_url))
-        text = _fetch(playlist_url, referer, timeout).decode('utf-8', errors='replace')
+        text = _fetch(playlist_url, referer, timeout, user_agent).decode('utf-8', errors='replace')
         if '#EXT-X-STREAM-INF' not in text:
             return playlist_url, text
         lines = text.splitlines()
@@ -189,7 +191,7 @@ def _decrypt_segment(data: bytes, key: bytes, iv: bytes) -> bytes:
     return plain
 
 
-def download_hls(url: str, destination: Path, referer: str, minimum_duration: float = 3.0, timeout: float | None = 1800.0) -> dict:
+def download_hls(url: str, destination: Path, referer: str, minimum_duration: float = 3.0, timeout: float | None = 1800.0, user_agent: str = _HEADERS_UA) -> dict:
     # Fetch every HLS segment as its own short-lived request with retries
     # instead of one long ffmpeg stream: the CDN resets long connections
     # mid-transfer, but a few megabytes per request survive that fine.
@@ -200,7 +202,7 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
     fetch_timeout = 30.0
     LOG.info('开始下载 HLS: %s -> %s', display_url(url), destination.name)
     try:
-        playlist_url, playlist_text = _resolve_media_playlist(url, referer, fetch_timeout)
+        playlist_url, playlist_text = _resolve_media_playlist(url, referer, fetch_timeout, user_agent)
         parsed = _parse_m3u8(playlist_text, playlist_url)
         segments = parsed['segments']
         if not segments:
@@ -222,7 +224,7 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
                     key_uri = segment['key_uri']
                     if key_uri and key_uri not in keys:
                         LOG.debug('获取分片密钥: %s', display_url(key_uri))
-                        keys[key_uri] = _fetch(key_uri, playlist_referer, fetch_timeout)
+                        keys[key_uri] = _fetch(key_uri, playlist_referer, fetch_timeout, user_agent)
                     data = None
                     last_error: Exception | None = None
                     seg_started = time.monotonic()
@@ -232,7 +234,8 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
                             raise TimeoutError(f'HLS download exceeded {timeout}s')
                         try:
                             data = _fetch(segment['url'], playlist_referer,
-                                          fetch_timeout if remaining is None else min(fetch_timeout, remaining))
+                                          fetch_timeout if remaining is None else min(fetch_timeout, remaining),
+                                          user_agent)
                             if key_uri:
                                 data = _decrypt_segment(data, keys[key_uri], segment['iv'])
                             break

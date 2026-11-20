@@ -8,40 +8,33 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.error import HTTPError
 
 from .core import (
+    Album,
     Episode,
     build_episode_filename,
-    parse_category_panel,
-    parse_detail_html,
     sanitize_filename,
     write_episode_nfo,
     write_tvshow_nfo,
 )
-from .cover import valid_cover, write_cover
-from .download import download_hls, probe_media, validate_media
-from .site import HuangguoClient
+from .cover import valid_cover
+from .download import probe_media, validate_media
+from .sites import AlbumRef, Category, IAiShortVideoSite, create_sites
 from .state import StateDB
 
 LOG = logging.getLogger('HGXZ')
 
 
 class Archiver:
-    MAX_CATEGORY_PAGES = 100
-
     def __init__(self, config: dict):
         self.config = config
-        site = config['site']
-        self.client = HuangguoClient(
-            site['base_url'],
-            float(site.get('request_interval', 2)),
-            int(site.get('timeout', 30)),
-            backup_urls=site.get('backup_urls', []),
-        )
+        # Every registered adapter runs on each task; site details (endpoint,
+        # categories, timing) are static on each implementation.
+        self.sites: list[IAiShortVideoSite] = create_sites()
         self.root = Path(config['download']['root'])
         self.state = StateDB(Path(config['state']['database']))
         self.retries = int(config['download'].get('retries', 3))
@@ -51,82 +44,91 @@ class Archiver:
         self.episode_timeout = float(config['download'].get('episode_timeout', 1800))
         LOG.info('媒体目录: %s', self.root)
         LOG.info('状态库: %s', config['state']['database'])
-        LOG.info('站点: %s', ', '.join(self.client.base_urls))
+        for site in self.sites:
+            LOG.info('站点: %s (%s) 分类: %s', site.name,
+                     ', '.join(site.base_urls),
+                     ', '.join(category.name for category in site.categories))
 
     def close(self):
         self.state.close()
 
-    def discover(self) -> list[tuple[int, dict]]:
-        seen: set[int] = set()
-        out: list[tuple[int, dict]] = []
-        for category in self.config['site']['categories']:
-            LOG.info('开始抓取分类列表: %s (%s)', category['name'], category['path'])
-            page = 1
-            category_ids: list[int] = []
-            known_total: int | None = None
-            while page <= self.MAX_CATEGORY_PAGES:
-                path = category['path'] if page == 1 else category['path'].rstrip('/') + f'/{page}/'
-                try:
-                    html = self.client.get_text(path)
-                except HTTPError as exc:
-                    # The site returns 404 for pages past the last one. Treat
-                    # that as the end of pagination instead of failing the
-                    # whole sync (which left the state DB empty).
-                    if exc.code == 404 and page > 1:
-                        LOG.info('category=%s page %d not found, stopping pagination',
-                                 category['name'], page)
-                        break
-                    raise
-                ids, page_total, has_next = parse_category_panel(html)
-                LOG.info('分类=%s 第 %d 页: 解析出 %d 部', category['name'], page, len(ids))
-                if page_total is not None:
-                    known_total = page_total
-                fresh = [i for i in ids if i not in category_ids]
-                category_ids.extend(fresh)
-                if not fresh:
-                    # The site ignored our page number and re-served the same
-                    # content; stop to avoid looping forever.
-                    break
-                if has_next is False:
-                    LOG.info('category=%s page %d is the last page, stopping pagination',
-                             category['name'], page)
-                    break
-                if known_total is not None and len(category_ids) >= known_total:
-                    break
-                page += 1
-            else:
-                LOG.warning('category=%s hit the %d-page cap, results may be incomplete',
-                            category['name'], self.MAX_CATEGORY_PAGES)
-            LOG.info('category=%s discovered=%d', category['name'], len(category_ids))
-            for album_id in category_ids:
-                if album_id not in seen:
-                    seen.add(album_id)
-                    out.append((album_id, category))
-        return out
+    def iter_discovery(self) -> Iterator[tuple[IAiShortVideoSite, list[AlbumRef], Category]]:
+        """Resolve lines, then yield one ranking page at a time.
 
-    def _album_dir(self, album, category: dict) -> Path:
-        library = sanitize_filename(category['library'])
-        row = self.state.album_row(album.id)
-        stored = (row['directory'] if row else '') or ''
+        The caller persists each batch before asking for the next one, so a
+        long ranking is never held in memory and pages already fetched are
+        already in the state DB if a later page fails.
+        """
+        for site in self.sites:
+            try:
+                site.refresh()
+            except Exception as exc:
+                LOG.exception('站点 %s 线路解析失败，跳过本站点: %s', site.name, exc)
+                continue
+            seen: set[int] = set()
+            for category in site.categories:
+                LOG.info('站点=%s 开始抓取分类列表: %s (%s)',
+                         site.name, category.name, category.path)
+                total = 0
+                try:
+                    for page in site.discover_pages(category):
+                        fresh: list[AlbumRef] = []
+                        for ref in page:
+                            if ref.id not in seen:
+                                seen.add(ref.id)
+                                fresh.append(ref)
+                        total += len(fresh)
+                        if fresh:
+                            LOG.info('站点=%s category=%s 本页新增 %d 部（本分类累计 %d）',
+                                     site.name, category.name, len(fresh), total)
+                            yield site, fresh, category
+                except Exception as exc:
+                    LOG.exception('站点=%s 分类=%s 榜单抓取失败: %s',
+                                  site.name, category.name, exc)
+
+    def _iter_only_id(self, only_id: int,
+                      only_site: str | None
+                      ) -> Iterator[tuple[IAiShortVideoSite, list[AlbumRef], Category]]:
+        """Forced single album: no ranking page, one synthetic batch per site.
+
+        Album IDs are per-site, so without ``only_site`` the first site that
+        resolves the ID wins and the scan loop stops.
+        """
+        targets = [s for s in self.sites if not only_site or s.name == only_site]
+        if not targets:
+            LOG.warning('--only-site=%s 未注册，已注册站点: %s', only_site,
+                        ', '.join(s.name for s in self.sites))
+        for site in targets:
+            try:
+                site.refresh()
+            except Exception as exc:
+                LOG.exception('站点 %s 线路解析失败，跳过本站点: %s', site.name, exc)
+                continue
+            yield site, [AlbumRef(only_id)], site.categories[0]
+
+    def _album_dir(self, album: Album, category: Category, stored: str = '') -> Path:
+        """Resolve the album folder, preferring the path already in the DB.
+
+        A title change on the site must not strand the old folder (and
+        duplicate the album in Emby); only paths that still exist inside the
+        current media root and library are trusted.
+        """
+        library = sanitize_filename(category.library)
         if stored:
             stored_path = Path(stored)
-            # Prefer the directory recorded in the state DB so a title change
-            # on the site does not strand the old folder (and duplicate the
-            # album in Emby). Only trust paths that still exist inside the
-            # current media root and library.
             try:
                 if (stored_path.is_dir() and stored_path.is_relative_to(self.root)
                         and stored_path.parent.name == library):
                     return stored_path
             except OSError:
                 pass
-        return self.root / library / f'{sanitize_filename(album.title)} [huangguo-{album.id}]'
+        return self.root / library / f'{sanitize_filename(album.title)} [{album.site_name}-{album.id}]'
 
-    def _complete_and_fresh(self, album_id: int) -> bool:
-        row = self.state.album_row(album_id)
+    def _complete_and_fresh(self, site_name: str, data_id: int) -> bool:
+        row = self.state.album_row(site_name, data_id)
         if row is None or not row['ended'] or row['episode_count'] < 1:
             return False
-        if not self.state.album_is_complete(album_id, row['episode_count']):
+        if not self.state.album_is_complete(int(row['id']), row['episode_count']):
             return False
         if not row['last_checked_at']:
             return False
@@ -136,26 +138,34 @@ class Archiver:
             return False
         return age.total_seconds() < self.recheck_days * 86400
 
-    def _sync_cover(self, album, poster: Path) -> None:
-        # Two independent sources: the API returns an AES-encrypted image,
-        # the og:image fallback is usually plain. A failure in one must not
-        # prevent trying the other.
-        for source, url in (('api', None), ('og:image', album.cover_url)):
-            try:
-                if source == 'api':
-                    url = self.client.cover_url(album.id)
-                if not url:
-                    continue
-                write_cover(self.client.get_bytes(url), poster)
-                LOG.info('album=%s 封面已保存 (%s)', album.id, source)
-                return
-            except Exception as exc:
-                LOG.warning('album=%s cover via %s failed: %s',
-                            album.id, source, exc)
+    def _download_allowed(self, site: IAiShortVideoSite, album_pk: int) -> bool:
+        """Only the owning site may download an album.
 
-    def _recorded_video_path(self, album_id: int, number: int) -> Path | None:
+        The stored ``site_name`` must be this site and ``origin_site`` must be
+        empty (unknown) or this site; albums from another origin site are left
+        alone.  Checked after every site's metadata phase, so ownership is
+        final when downloads start.
+        """
+        row = self.state.album_row_by_pk(album_pk)
+        if row is None:
+            return False
+        site_name = (row['site_name'] or '').strip()
+        origin_site = (row['origin_site'] or '').strip()
+        return site_name == site.name and origin_site in ('', site.name)
+
+    def _sync_cover(self, site: IAiShortVideoSite, album, poster: Path) -> None:
+        # The site adapter decides which source to try (API ciphertext, then
+        # the plain og:image); a cover failure must not abort the album sync.
+        try:
+            source = site.save_cover(album.id, poster, album.cover_url)
+        except Exception as exc:
+            LOG.warning('album=%s 封面获取失败: %s', album.id, exc)
+            return
+        LOG.info('album=%s 封面已保存 (%s)', album.id, source)
+
+    def _recorded_video_path(self, album_pk: int, number: int) -> Path | None:
         """Path the episode was actually downloaded to, if it still exists."""
-        row = self.state.episode_row(album_id, number)
+        row = self.state.episode_row(album_pk, number)
         if not row or not row['path']:
             return None
         path = Path(row['path'])
@@ -178,60 +188,113 @@ class Archiver:
             return None
         return None
 
-    def sync_album(self, album_id: int, category: dict, *,
-                   metadata_only: bool = False,
-                   max_episodes: int | None = None,
-                   force: bool = False) -> dict:
-        LOG.info('album=%s 抓取详情页 /video/%s/', album_id, album_id)
-        html = self.client.get_text(f'/video/{album_id}/')
-        album = parse_detail_html(album_id, category['name'], html)
-        LOG.info('album=%s [%s] 分类=%s, 共 %d 集, %s',
-                 album.id, album.title, album.category, album.episode_count,
-                 '已完结' if album.ended else '连载中')
-        cat_match = next((c for c in self.config['site']['categories'] if c['name'] == album.category), None)
+    def sync_album_metadata(self, site: IAiShortVideoSite, album_id: int,
+                            category: Category, *,
+                            metadata_only: bool = False,
+                            max_episodes: int | None = None,
+                            is_origin: bool | None = None,
+                            ) -> tuple[dict, Album | None, int | None]:
+        """Phase 1: album row, NFO and cover for one site.
+
+        Episode videos are never touched here.  When ``metadata_only`` is set,
+        episode NFOs are written too; otherwise they are produced by
+        :meth:`download_album` next to the video they describe.
+        """
+        album = site.fetch_album(album_id, category, is_origin=is_origin)
+        LOG.info('album=%s [%s] 站点=%s 分类=%s, 共 %d 集, %s',
+                 album.id, album.title, site.name, album.category,
+                 album.episode_count, '已完结' if album.ended else '连载中')
+        cat_match = next((c for c in site.categories if c.name == album.category), None)
         if cat_match:
             category = cat_match
-        elif album.category != category['name']:
+        elif album.category != category.name:
             LOG.warning('skip album=%s expected=%s actual=%s',
-                        album.id, category['name'], album.category)
+                        album.id, category.name, album.category)
             return {'album_id': album.id, 'skipped': True,
-                    'expected_category': category['name'],
-                    'actual_category': album.category}
-        album_dir = self._album_dir(album, category)
-        LOG.debug('album=%s 目录: %s', album.id, album_dir)
-        self.state.upsert_album(album.id, album.category, album.title,
-                                album.episode_count, album.ended,
-                                str(album_dir))
+                    'expected_category': category.name,
+                    'actual_category': album.category}, None, None
+        candidate = (self.root / sanitize_filename(category.library)
+                     / f'{sanitize_filename(album.title)} [{album.site_name}-{album.id}]')
+        resolved = self.state.upsert_album(
+            album.id, album.category, album.title,
+            album.episode_count, album.ended, str(candidate),
+            site_name=album.site_name, origin_site=album.origin_site)
+        if resolved is None:
+            LOG.info('album=%s [%s] 与其他站点同名且非本站原创，站点 %s 不更新',
+                     album.id, album.title, site.name)
+            return {'album_id': album.id, 'skipped': True,
+                    'reason': 'duplicate_title'}, None, None
+        album_pk, stored_dir = resolved
+        album_dir = self._album_dir(album, category, stored_dir)
+        if str(album_dir) != stored_dir:
+            self.state.set_album_directory(album.site_name, album.id, str(album_dir))
+        LOG.debug('album=%s pk=%s 目录: %s', album.id, album_pk, album_dir)
+        # Subscription is local user state, not site data: read it back from
+        # the row so the result (and the download phase) sees the stored value.
+        row = self.state.album_row(album.site_name, album.id)
+        if row is not None:
+            album.subscribe = bool(row['subscribe'])
         season_dir = album_dir / 'Season 01'
         season_dir.mkdir(parents=True, exist_ok=True)
-        write_tvshow_nfo(album_dir / 'tvshow.nfo', album)
+        write_tvshow_nfo(album_dir / 'tvshow.nfo', album, studio=site.studio)
         poster = album_dir / 'poster.jpg'
         if not valid_cover(poster):
             LOG.info('album=%s 封面缺失，开始获取', album.id)
-            self._sync_cover(album, poster)
+            self._sync_cover(site, album, poster)
         else:
             LOG.debug('album=%s 封面已存在，跳过', album.id)
         limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
+        if metadata_only:
+            for number in range(1, limit + 1):
+                video = season_dir / build_episode_filename(album.title, number)
+                ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
+                write_episode_nfo(video.with_suffix('.nfo'), album, ep,
+                                  studio=site.studio)
+            LOG.info('album=%s [%s] 仅更新元数据 (%d 集)', album.id, album.title, limit)
+        result = {'album': asdict(album), 'album_pk': album_pk,
+                  'directory': str(album_dir),
+                  'episodes_done': 0, 'metadata_only': metadata_only}
+        return result, album, album_pk
+
+    def download_album(self, site: IAiShortVideoSite, album: Album,
+                       album_pk: int, album_dir: Path, *,
+                       max_episodes: int | None = None,
+                       force: bool = False) -> tuple[int, list[int]]:
+        """Phase 2: download missing episodes for one album.
+
+        Runs only after every site has finished its metadata phase, so the
+        final ``site_name``/``origin_site`` ownership in the state DB decides
+        whether this site may download the album.  Automatic tasks (``force``
+        is False) only download subscribed albums; a manually triggered single
+        album (``--only-id`` / WebUI 单专辑) bypasses the subscription check.
+        """
+        season_dir = album_dir / 'Season 01'
+        limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
+        if not self._download_allowed(site, album_pk):
+            LOG.info('album=%s [%s] 归属站点不是 %s，仅更新元数据，不下载',
+                     album.id, album.title, site.name)
+            return 0, []
+        row = self.state.album_row_by_pk(album_pk)
+        if not force and not (row and int(row['subscribe'] or 0)):
+            LOG.info('album=%s [%s] 未订阅，自动任务跳过下载', album.id, album.title)
+            return 0, []
         done = 0
         failed_episodes: list[int] = []
-        pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album.id, n)]
-        if metadata_only:
-            LOG.info('album=%s [%s] 仅更新元数据 (%d 集)', album.id, album.title, limit)
-        elif pending:
-            LOG.info('album=%s [%s] 开始同步: 待下载 %d/%d 集', album.id, album.title, len(pending), limit)
+        pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album_pk, n)]
+        if pending:
+            LOG.info('album=%s [%s] 开始下载: 待下载 %d/%d 集',
+                     album.id, album.title, len(pending), limit)
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
-            if metadata_only:
-                write_episode_nfo(video.with_suffix('.nfo'), album, ep)
-                continue
-            if self.state.episode_done(album.id, number):
+            if self.state.episode_done(album_pk, number):
                 # The file was downloaded under an older title, so its name no
                 # longer matches the one derived from the current title; keep
                 # the sidecar next to the video it actually describes.
-                recorded = self._recorded_video_path(album.id, number) or video
+                recorded = self._recorded_video_path(album_pk, number) or video
                 if not recorded.with_suffix('.nfo').exists():
-                    write_episode_nfo(recorded.with_suffix('.nfo'), album, ep)
+                    write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
+                                      studio=site.studio)
                 done += 1
                 LOG.debug('album=%s ep=%s 已下载，跳过 (%s)', album.id, number, recorded.name)
                 continue
@@ -239,7 +302,8 @@ class Archiver:
             # that are already sitting in this folder under the old name.
             existing = self._find_episode_video(season_dir, number)
             if existing is None:
-                write_episode_nfo(video.with_suffix('.nfo'), album, ep)
+                write_episode_nfo(video.with_suffix('.nfo'), album, ep,
+                                  studio=site.studio)
                 if video.exists():
                     existing = video
             if existing is not None:
@@ -248,10 +312,11 @@ class Archiver:
                 try:
                     info = probe_media(existing)
                     if validate_media(info, self.minimum_duration):
-                        self.state.mark_episode(album.id, number, str(existing), 'done',
+                        self.state.mark_episode(album_pk, number, str(existing), 'done',
                                                 info.get('size', 0))
                         if not existing.with_suffix('.nfo').exists():
-                            write_episode_nfo(existing.with_suffix('.nfo'), album, ep)
+                            write_episode_nfo(existing.with_suffix('.nfo'), album,
+                                              ep, studio=site.studio)
                         done += 1
                         LOG.info('album=%s ep=%s 已有文件有效，跳过下载 (%.0f 秒)',
                                  album.id, number, info.get('duration', 0))
@@ -262,7 +327,7 @@ class Archiver:
                     LOG.warning('album=%s ep=%s 已有文件探测失败，将重新下载: %s',
                                 album.id, number, exc)
             if not force:
-                failed_at = self.state.episode_failed_at(album.id, number)
+                failed_at = self.state.episode_failed_at(album_pk, number)
                 if failed_at:
                     try:
                         age = datetime.now(timezone.utc) - datetime.fromisoformat(failed_at)
@@ -278,10 +343,11 @@ class Archiver:
             succeeded = False
             for attempt in range(1, self.retries + 1):
                 try:
-                    url = self.client.play_url(album.id, number)
-                    info = download_hls(url, video, self.client.base_url + '/',
-                                        self.minimum_duration, timeout=self.episode_timeout)
-                    self.state.mark_episode(album.id, number, str(video), 'done',
+                    info = site.download_episode(
+                        album.id, number, video,
+                        minimum_duration=self.minimum_duration,
+                        timeout=self.episode_timeout)
+                    self.state.mark_episode(album_pk, number, str(video), 'done',
                                             info.get('size', 0))
                     done += 1
                     succeeded = True
@@ -311,50 +377,93 @@ class Archiver:
                 # Recorded even for permanent failures so the cooldown applies,
                 # the WebUI shows the episode as failed, and later syncs do not
                 # keep hammering a withdrawn episode.
-                self.state.mark_episode(album.id, number, str(video), 'failed')
+                self.state.mark_episode(album_pk, number, str(video), 'failed')
                 failed_episodes.append(number)
                 LOG.error('album=%s ep=%s giving up after %s attempt(s): %s',
                           album.id, number, attempt, last)
-        if pending and done == limit and not metadata_only:
+        if pending and done == limit:
             LOG.info('album=%s [%s] 全部 %d 集已下载完毕', album.id, album.title, limit)
-        result = {'album': asdict(album), 'directory': str(album_dir),
-                  'episodes_done': done, 'metadata_only': metadata_only}
         if failed_episodes:
-            result['failed_episodes'] = failed_episodes
             LOG.error('album=%s finished with %d failed episodes: %s',
                       album.id, len(failed_episodes), failed_episodes)
-        return result
+        return done, failed_episodes
 
-    def scan(self, *, metadata_only=False, only_id=None,
+    def scan(self, *, metadata_only=False, only_id=None, only_site=None,
              max_albums=None, max_episodes=None):
-        force = bool(only_id)
-        if only_id:
-            found = [(only_id, self.config['site']['categories'][0])]
+        force = only_id is not None
+        if only_id is not None:
+            batches = self._iter_only_id(only_id, only_site)
         else:
-            found = self.discover()
-        if max_albums:
-            found = found[:max_albums]
-        results = []
+            batches = self.iter_discovery()
+        # With a bare --only-id every site is tried; stop at the first site that
+        # actually resolves the album so a matching ID elsewhere is not touched.
+        stop_after_first = force and not only_site
+        results: list[dict] = []
+        # Albums whose metadata is complete, grouped for phase 2.  Downloads
+        # start only after this list is filled by every site.
+        pending_downloads: list[tuple[IAiShortVideoSite, Album, int, Path, dict]] = []
         failures = 0
         skipped_complete = 0
-        LOG.info('同步开始: 共 %d 部待处理 (metadata_only=%s)',
-                 len(found), metadata_only)
-        for index, (album_id, category) in enumerate(found, 1):
-            LOG.info('处理进度 %d/%d: album=%s', index, len(found), album_id)
-            if not force and self._complete_and_fresh(album_id):
-                skipped_complete += 1
-                LOG.info('album=%s 已完成且 %d 天内复查过，跳过', album_id, self.recheck_days)
-                continue
-            try:
-                result = self.sync_album(
-                    album_id, category, metadata_only=metadata_only,
-                    max_episodes=max_episodes, force=force)
-                results.append(result)
-                if result.get('failed_episodes'):
+        processed = 0
+        stop = False
+        LOG.info('元数据阶段开始（榜单按页抓取并即时入库, metadata_only=%s）',
+                 metadata_only)
+        for site, refs, category in batches:
+            for ref in refs:
+                if max_albums and processed >= max_albums:
+                    stop = True
+                    break
+                processed += 1
+                album_id = ref.id
+                LOG.info('元数据进度 #%d: 站点=%s album=%s',
+                         processed, site.name, album_id)
+                if not force and self._complete_and_fresh(site.name, album_id):
+                    skipped_complete += 1
+                    LOG.info('album=%s 已完成且 %d 天内复查过，跳过',
+                             album_id, self.recheck_days)
+                    continue
+                try:
+                    result, album, album_pk = self.sync_album_metadata(
+                        site, album_id, category, metadata_only=metadata_only,
+                        max_episodes=max_episodes, is_origin=ref.is_origin)
+                except Exception as exc:
                     failures += 1
-            except Exception as exc:
-                failures += 1
-                LOG.exception('sync album %s failed: %s', album_id, exc)
+                    LOG.exception('sync album metadata %s (site=%s) failed: %s',
+                                  album_id, site.name, exc)
+                    continue
+                results.append(result)
+                if album is not None and album_pk is not None:
+                    pending_downloads.append(
+                        (site, album, album_pk, Path(result['directory']), result))
+                    if stop_after_first:
+                        LOG.info('--only-id 已由站点 %s 解析成功，跳过其余站点', site.name)
+                        stop = True
+                        break
+            if max_albums and processed >= max_albums:
+                stop = True
+            if stop:
+                # Do not ask the discovery generator for another page/batch.
+                break
+        LOG.info('所有站点元数据阶段完成: 成功 %d 部，进入下载阶段 %d 部',
+                 len(results), len(pending_downloads))
+        if not metadata_only:
+            LOG.info('下载阶段开始')
+            for index, (site, album, album_pk, album_dir, result) in enumerate(pending_downloads, 1):
+                LOG.info('下载进度 %d/%d: 站点=%s album=%s',
+                         index, len(pending_downloads), site.name, album.id)
+                try:
+                    done, failed_episodes = self.download_album(
+                        site, album, album_pk, album_dir,
+                        max_episodes=max_episodes, force=force)
+                except Exception as exc:
+                    failures += 1
+                    LOG.exception('download album %s (site=%s) failed: %s',
+                                  album.id, site.name, exc)
+                    continue
+                result['episodes_done'] = done
+                if failed_episodes:
+                    result['failed_episodes'] = failed_episodes
+                    failures += 1
         episodes_done = sum(r.get('episodes_done', 0) for r in results)
         LOG.info('sync finished synced=%d failures=%d skipped=%d episodes=%d',
                  len(results), failures, skipped_complete, episodes_done)
@@ -365,7 +474,8 @@ def load_config(path: Path) -> dict:
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def run_daemon(config: dict, schedule: str, web_port: int = 8099) -> int:
+def run_daemon(config: dict, schedule: str, web_port: int = 8099,
+               metadata_only: bool = False) -> int:
     import uvicorn
 
     from .web.app import (
@@ -395,8 +505,10 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099) -> int:
 
     archiver = Archiver(config)
     archiver_ref = [archiver]
-    set_shared_state(archiver.state, log_buf, archiver_ref)
-    LOG.info('常驻模式: 每日 %s 执行同步, WebUI 端口 %s', schedule, web_port)
+    set_shared_state(archiver.state, log_buf, archiver_ref,
+                     metadata_only=metadata_only)
+    mode = '仅刷新元数据（不下载视频）' if metadata_only else '完整同步'
+    LOG.info('常驻模式: 每日 %s 执行%s, WebUI 端口 %s', schedule, mode, web_port)
 
     from .web.app import _sync_status
 
@@ -414,8 +526,8 @@ def run_daemon(config: dict, schedule: str, web_port: int = 8099) -> int:
                 LOG.warning('scheduled sync skipped: another sync is already running')
             else:
                 try:
-                    LOG.info('定时同步开始')
-                    archiver.scan()
+                    LOG.info('定时任务开始: %s', mode)
+                    archiver.scan(metadata_only=metadata_only)
                     mark_sync_finished()
                 except Exception as exc:
                     _sync_status['last_error'] = str(exc)
@@ -448,6 +560,8 @@ def main() -> int:
     parser.add_argument('--config', default='/config/config.json')
     parser.add_argument('--metadata-only', action='store_true')
     parser.add_argument('--only-id', type=int)
+    parser.add_argument('--only-site',
+                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub）')
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')
@@ -474,12 +588,13 @@ def main() -> int:
             logging.getLogger('HGXZ').warning('failed to set umask=%s: %s', umask_val, exc)
     config = load_config(Path(args.config))
     LOG.info('配置已加载: %s', Path(args.config).resolve())
-    LOG.info('启动参数: metadata_only=%s only_id=%s max_albums=%s max_episodes=%s daemon=%s',
-             args.metadata_only, args.only_id, args.max_albums,
+    LOG.info('启动参数: metadata_only=%s only_id=%s only_site=%s max_albums=%s max_episodes=%s daemon=%s',
+             args.metadata_only, args.only_id, args.only_site, args.max_albums,
              args.max_episodes, args.daemon)
 
     if args.daemon:
-        return run_daemon(config, args.schedule, args.port)
+        return run_daemon(config, args.schedule, args.port,
+                          metadata_only=args.metadata_only)
 
     if args.scan_existing:
         from .scanner import scan_existing
@@ -495,14 +610,7 @@ def main() -> int:
 
     if args.rebuild_covers:
         from .rebuild_covers import rebuild
-        site = config['site']
-        client = HuangguoClient(
-            site['base_url'],
-            float(site.get('request_interval', 2)),
-            int(site.get('timeout', 30)),
-            backup_urls=site.get('backup_urls', []),
-        )
-        result = rebuild(Path(config['download']['root']), client)
+        result = rebuild(Path(config['download']['root']), create_sites())
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result['failed'] == 0 else 1
 
@@ -510,7 +618,8 @@ def main() -> int:
     try:
         results, failures = archiver.scan(
             metadata_only=args.metadata_only, only_id=args.only_id,
-            max_albums=args.max_albums, max_episodes=args.max_episodes)
+            only_site=args.only_site, max_albums=args.max_albums,
+            max_episodes=args.max_episodes)
     finally:
         archiver.close()
     if args.json:

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
 import sqlite3
-from datetime import datetime, timezone
 import threading
+from datetime import datetime, timezone
+from pathlib import Path
 
 
 class StateDB:
@@ -16,18 +16,28 @@ class StateDB:
         # request handlers); wait for a busy writer instead of failing.
         self.conn.execute('PRAGMA busy_timeout=10000')
         self._lock = threading.RLock()
+        # State tables carry a j_ prefix.  Older databases may still contain
+        # albums/episodes with a different schema; they are simply ignored --
+        # there is no migration.
         self.conn.executescript('''
-        CREATE TABLE IF NOT EXISTS albums (
-          id INTEGER PRIMARY KEY,
+        CREATE TABLE IF NOT EXISTS j_albums (
+          -- Internal autoincrement key: album IDs are only unique per site,
+          -- so the site's own ID lives in ``data_id``.
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          data_id INTEGER NOT NULL,
           category TEXT NOT NULL,
           title TEXT NOT NULL,
           episode_count INTEGER NOT NULL DEFAULT 0,
           ended INTEGER NOT NULL DEFAULT 0,
           directory TEXT NOT NULL DEFAULT '',
+          site_name TEXT NOT NULL DEFAULT '',
+          origin_site TEXT NOT NULL DEFAULT '',
+          subscribe INTEGER NOT NULL DEFAULT 0,
           last_checked_at TEXT,
           last_changed_at TEXT
         );
-        CREATE TABLE IF NOT EXISTS episodes (
+        CREATE TABLE IF NOT EXISTS j_episodes (
+          -- References j_albums.id (the internal key), not the site data id.
           album_id INTEGER NOT NULL,
           episode INTEGER NOT NULL,
           path TEXT NOT NULL,
@@ -36,45 +46,113 @@ class StateDB:
           size_bytes INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY(album_id, episode)
         );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_j_albums_site_data ON j_albums(site_name, data_id);
+        CREATE INDEX IF NOT EXISTS idx_j_albums_category ON j_albums(category);
+        CREATE INDEX IF NOT EXISTS idx_j_albums_title ON j_albums(title);
+        CREATE INDEX IF NOT EXISTS idx_j_albums_site_name ON j_albums(site_name);
+        CREATE INDEX IF NOT EXISTS idx_j_albums_origin_site ON j_albums(origin_site);
         ''')
         self.conn.commit()
-        self._migrate()
-
-    def _migrate(self) -> None:
-        cols = {row[1] for row in self.conn.execute('PRAGMA table_info(albums)')}
-        if 'directory' not in cols:
-            self.conn.execute("ALTER TABLE albums ADD COLUMN directory TEXT NOT NULL DEFAULT ''")
-            self.conn.commit()
-        ep_cols = {row[1] for row in self.conn.execute('PRAGMA table_info(episodes)')}
-        if 'size_bytes' not in ep_cols:
-            self.conn.execute('ALTER TABLE episodes ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0')
-            self.conn.commit()
 
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
-    def upsert_album(self, album_id: int, category: str, title: str,
-                     episode_count: int, ended: bool, directory: str = '') -> None:
+    def upsert_album(self, data_id: int, category: str, title: str,
+                     episode_count: int, ended: bool, directory: str = '',
+                     *, site_name: str = '',
+                     origin_site: str = '') -> tuple[int, str] | None:
+        """Insert or update one album and resolve cross-site same-title copies.
+
+        Identity is ``(site_name, data_id)``: sites have independent album-ID
+        spaces, so the same ``data_id`` on two sites is two different shows.
+        ``j_albums.id`` is an internal autoincrement key shared with
+        ``j_episodes`` and the WebUI routes.
+
+        When another site already owns an album with the same title:
+        - incoming album is not its site's original -> ignore it (return None);
+        - incoming album is its site's original -> take the record over,
+          keeping its internal id, episodes and directory.
+
+        Returns ``(album_pk, directory)``, or ``None`` when ignored.
+        """
         now = self._now()
         with self._lock:
-            self.conn.execute('''
-              INSERT INTO albums(id,category,title,episode_count,ended,directory,last_checked_at,last_changed_at)
-              VALUES(?,?,?,?,?,?,?,?)
-              ON CONFLICT(id) DO UPDATE SET category=excluded.category,title=excluded.title,
-                episode_count=excluded.episode_count,ended=excluded.ended,
-                directory=CASE WHEN excluded.directory != '' THEN excluded.directory ELSE albums.directory END,
-                last_checked_at=excluded.last_checked_at,
-                last_changed_at=CASE WHEN albums.episode_count != excluded.episode_count OR albums.ended != excluded.ended
-                  THEN excluded.last_changed_at ELSE albums.last_changed_at END
-            ''', (album_id, category, title, episode_count, int(ended), directory, now, now))
+            row = self.conn.execute(
+                'SELECT * FROM j_albums WHERE site_name=? AND data_id=?',
+                (site_name, data_id)).fetchone()
+            if row is not None:
+                directory = row['directory'] or directory
+                self._update_album(row, data_id, category, title, episode_count,
+                                   ended, directory, site_name, origin_site, now)
+                self.conn.commit()
+                return int(row['id']), directory
+
+            if site_name and title:
+                other = self.conn.execute(
+                    'SELECT * FROM j_albums WHERE title=? AND site_name != ? '
+                    'ORDER BY id LIMIT 1', (title, site_name)).fetchone()
+                if other is not None:
+                    incoming_original = bool(origin_site) and origin_site == site_name
+                    if not incoming_original:
+                        return None
+                    directory = other['directory'] or directory
+                    self._update_album(other, data_id, category, title,
+                                       episode_count, ended, directory,
+                                       site_name, origin_site, now,
+                                       identity_changed=True)
+                    self.conn.commit()
+                    return int(other['id']), directory
+
+            cursor = self.conn.execute('''
+              INSERT INTO j_albums(data_id,category,title,episode_count,ended,
+                                   directory,site_name,origin_site,
+                                   last_checked_at,last_changed_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?)
+            ''', (data_id, category, title, episode_count, int(ended), directory,
+                  site_name, origin_site, now, now))
+            self.conn.commit()
+            return int(cursor.lastrowid), directory
+
+    def _update_album(self, row: sqlite3.Row, data_id: int, category: str,
+                      title: str, episode_count: int, ended: bool,
+                      directory: str, site_name: str, origin_site: str,
+                      now: str, identity_changed: bool = False) -> None:
+        changed = (identity_changed
+                   or row['episode_count'] != episode_count
+                   or bool(row['ended']) != bool(ended)
+                   or row['title'] != title)
+        self.conn.execute('''
+          UPDATE j_albums SET data_id=?, category=?, title=?, episode_count=?,
+            ended=?, directory=?, site_name=?, origin_site=?,
+            last_checked_at=?, last_changed_at=?
+          WHERE id=?
+        ''', (data_id, category, title, episode_count, int(ended), directory,
+              site_name, origin_site or row['origin_site'], now,
+              now if changed else row['last_changed_at'], row['id']))
+
+    def set_subscribe(self, site_name: str, data_id: int, subscribe: bool) -> bool:
+        """Update the local subscription flag; False when the album is unknown."""
+        with self._lock:
+            cursor = self.conn.execute(
+                'UPDATE j_albums SET subscribe=? WHERE site_name=? AND data_id=?',
+                (1 if subscribe else 0, site_name, data_id))
+            self.conn.commit()
+            return cursor.rowcount > 0
+
+    def set_album_directory(self, site_name: str, data_id: int,
+                            directory: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                'UPDATE j_albums SET directory=? WHERE site_name=? AND data_id=?',
+                (directory, site_name, data_id))
             self.conn.commit()
 
     def mark_episode(self, album_id: int, episode: int, path: str, status: str,
                      size_bytes: int = 0) -> None:
         with self._lock:
             self.conn.execute('''
-              INSERT INTO episodes(album_id,episode,path,status,updated_at,size_bytes) VALUES(?,?,?,?,?,?)
+              INSERT INTO j_episodes(album_id,episode,path,status,updated_at,size_bytes) VALUES(?,?,?,?,?,?)
               ON CONFLICT(album_id,episode) DO UPDATE SET path=excluded.path,status=excluded.status,
                 updated_at=excluded.updated_at,size_bytes=excluded.size_bytes
             ''', (album_id, episode, path, status, self._now(), max(0, int(size_bytes))))
@@ -83,32 +161,43 @@ class StateDB:
     def episode_done(self, album_id: int, episode: int) -> bool:
         with self._lock:
             row = self.conn.execute(
-                'SELECT status,path FROM episodes WHERE album_id=? AND episode=?',
+                'SELECT status,path FROM j_episodes WHERE album_id=? AND episode=?',
                 (album_id, episode)).fetchone()
             return bool(row and row['status'] == 'done' and Path(row['path']).exists())
 
     def episode_row(self, album_id: int, episode: int) -> sqlite3.Row | None:
         with self._lock:
             return self.conn.execute(
-                'SELECT * FROM episodes WHERE album_id=? AND episode=?',
+                'SELECT * FROM j_episodes WHERE album_id=? AND episode=?',
                 (album_id, episode)).fetchone()
 
     def episode_failed_at(self, album_id: int, episode: int) -> str | None:
         with self._lock:
             row = self.conn.execute(
-                'SELECT status,updated_at FROM episodes WHERE album_id=? AND episode=?',
+                'SELECT status,updated_at FROM j_episodes WHERE album_id=? AND episode=?',
                 (album_id, episode)).fetchone()
             return row['updated_at'] if row and row['status'] == 'failed' else None
 
-    def album_row(self, album_id: int) -> sqlite3.Row | None:
+    def album_row(self, site_name: str, data_id: int) -> sqlite3.Row | None:
         with self._lock:
-            return self.conn.execute('SELECT * FROM albums WHERE id=?', (album_id,)).fetchone()
+            return self.conn.execute(
+                'SELECT * FROM j_albums WHERE site_name=? AND data_id=?',
+                (site_name, data_id)).fetchone()
 
-    def album_is_complete(self, album_id: int, episode_count: int) -> bool:
+    def album_row_by_pk(self, album_pk: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute(
+                'SELECT * FROM j_albums WHERE id=?', (album_pk,)).fetchone()
+
+    def album_pk(self, site_name: str, data_id: int) -> int | None:
+        row = self.album_row(site_name, data_id)
+        return int(row['id']) if row else None
+
+    def album_is_complete(self, album_pk: int, episode_count: int) -> bool:
         with self._lock:
             rows = self.conn.execute(
-                'SELECT episode,path,status FROM episodes WHERE album_id=?',
-                (album_id,)).fetchall()
+                'SELECT episode,path,status FROM j_episodes WHERE album_id=?',
+                (album_pk,)).fetchall()
             done = {row['episode']: row['path'] for row in rows if row['status'] == 'done'}
             if episode_count < 1 or len(done) < episode_count:
                 return False
@@ -118,54 +207,81 @@ class StateDB:
     def unfinished_albums(self) -> list[dict]:
         with self._lock:
             return [dict(x) for x in self.conn.execute(
-                'SELECT * FROM albums WHERE ended=0 ORDER BY id')]
+                'SELECT * FROM j_albums WHERE ended=0 ORDER BY id')]
 
     # ---- WebUI query methods ----
 
-    def all_albums(self, category: str | None = None,
-                   status: str | None = None,
-                   search: str | None = None) -> list[dict]:
-        query = '''
-          SELECT a.*,
-            COALESCE(e.done_count, 0) AS done_count,
-            COALESCE(e.failed_count, 0) AS failed_count
-          FROM albums a
-          LEFT JOIN (
-            SELECT album_id,
-              SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_count,
-              SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count
-            FROM episodes GROUP BY album_id
-          ) e ON a.id = e.album_id
-          WHERE 1=1
-        '''
+    _ALBUM_FROM = '''
+      FROM j_albums a
+      LEFT JOIN (
+        SELECT album_id,
+          SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS done_count,
+          SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_count
+        FROM j_episodes GROUP BY album_id
+      ) e ON a.id = e.album_id
+    '''
+
+    @staticmethod
+    def _album_where(category: str | None, status: str | None,
+                     search: str | None, origin: str | None) -> tuple[str, list]:
+        """Shared WHERE clause for the WebUI album list and its count."""
+        where = ['1=1']
         params: list = []
         if category:
-            query += ' AND a.category = ?'
+            where.append('a.category = ?')
             params.append(category)
         if search:
-            query += ' AND a.title LIKE ?'
+            where.append('a.title LIKE ?')
             params.append(f'%{search}%')
+        if origin == 'original':
+            where.append("a.origin_site != ''")
+        elif origin == 'non_original':
+            where.append("a.origin_site = ''")
         if status == 'done':
-            query += (' AND a.ended = 1 AND COALESCE(e.done_count, 0) >= a.episode_count'
-                      ' AND a.episode_count > 0')
+            where.append('a.ended = 1 AND COALESCE(e.done_count, 0) >= a.episode_count'
+                         ' AND a.episode_count > 0')
         elif status == 'failed':
-            query += ' AND COALESCE(e.failed_count, 0) > 0'
+            where.append('COALESCE(e.failed_count, 0) > 0')
         elif status == 'downloading':
-            query += ' AND (a.ended = 0 OR COALESCE(e.done_count, 0) < a.episode_count)'
-        query += ' ORDER BY a.last_checked_at DESC'
+            where.append('(a.ended = 0 OR COALESCE(e.done_count, 0) < a.episode_count)')
+        return ' AND '.join(where), params
+
+    def all_albums(self, category: str | None = None,
+                   status: str | None = None,
+                   search: str | None = None,
+                   origin: str | None = None,
+                   limit: int | None = None,
+                   offset: int = 0) -> list[dict]:
+        where, params = self._album_where(category, status, search, origin)
+        query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
+                 'COALESCE(e.failed_count, 0) AS failed_count'
+                 + self._ALBUM_FROM + f' WHERE {where} ORDER BY a.last_checked_at DESC')
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            params += [int(limit), max(0, int(offset))]
         with self._lock:
             return [dict(row) for row in self.conn.execute(query, params)]
 
-    def album_with_episodes(self, album_id: int) -> dict | None:
+    def count_albums(self, category: str | None = None,
+                     status: str | None = None,
+                     search: str | None = None,
+                     origin: str | None = None) -> int:
+        where, params = self._album_where(category, status, search, origin)
+        query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
         with self._lock:
-            album = self.album_row(album_id)
-            if not album:
-                return None
+            return self.conn.execute(query, params).fetchone()['c']
+
+    def album_with_episodes(self, site_name: str, data_id: int) -> dict | None:
+        album = self.album_row(site_name, data_id)
+        if not album:
+            return None
+        album_pk = int(album['id'])
+        with self._lock:
             result = dict(album)
             episodes = self.conn.execute(
                 'SELECT episode, path, status, updated_at, size_bytes '
-                'FROM episodes WHERE album_id=? ORDER BY episode',
-                (album_id,)).fetchall()
+                'FROM j_episodes WHERE album_id=? ORDER BY episode',
+                (album_pk,)).fetchall()
             result['episodes'] = [dict(e) for e in episodes]
             done = sum(1 for e in episodes if e['status'] == 'done')
             failed = sum(1 for e in episodes if e['status'] == 'failed')
@@ -175,28 +291,31 @@ class StateDB:
 
     def dashboard_stats(self) -> dict:
         with self._lock:
-            albums = self.conn.execute('SELECT COUNT(*) AS c FROM albums').fetchone()['c']
+            albums = self.conn.execute('SELECT COUNT(*) AS c FROM j_albums').fetchone()['c']
             total = self.conn.execute(
-                'SELECT COALESCE(SUM(episode_count), 0) AS c FROM albums').fetchone()['c']
+                'SELECT COALESCE(SUM(episode_count), 0) AS c FROM j_albums').fetchone()['c']
             done = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM episodes WHERE status='done'").fetchone()['c']
+                "SELECT COUNT(*) AS c FROM j_episodes WHERE status='done'").fetchone()['c']
             failed = self.conn.execute(
-                "SELECT COUNT(*) AS c FROM episodes WHERE status='failed'").fetchone()['c']
+                "SELECT COUNT(*) AS c FROM j_episodes WHERE status='failed'").fetchone()['c']
             ended = self.conn.execute(
-                'SELECT COUNT(*) AS c FROM albums WHERE ended=1').fetchone()['c']
+                'SELECT COUNT(*) AS c FROM j_albums WHERE ended=1').fetchone()['c']
             complete = self.conn.execute('''
-                SELECT COUNT(*) AS c FROM albums a
+                SELECT COUNT(*) AS c FROM j_albums a
                 JOIN (SELECT album_id, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS d
-                      FROM episodes GROUP BY album_id) e ON e.album_id = a.id
+                      FROM j_episodes GROUP BY album_id) e ON e.album_id = a.id
                 WHERE a.episode_count > 0 AND e.d >= a.episode_count
             ''').fetchone()['c']
             bytes_total = self.conn.execute(
-                "SELECT COALESCE(SUM(size_bytes), 0) AS c FROM episodes WHERE status='done'"
+                "SELECT COALESCE(SUM(size_bytes), 0) AS c FROM j_episodes WHERE status='done'"
             ).fetchone()['c']
             categories = [row['category'] for row in self.conn.execute(
-                'SELECT DISTINCT category FROM albums ORDER BY category')]
+                'SELECT DISTINCT category FROM j_albums ORDER BY category')]
+            subscribed = self.conn.execute(
+                'SELECT COUNT(*) AS c FROM j_albums WHERE subscribe=1').fetchone()['c']
             return {
                 'albums': albums,
+                'subscribed_albums': subscribed,
                 'total_episodes': total,
                 'done_episodes': done,
                 'failed_episodes': failed,
@@ -215,7 +334,7 @@ class StateDB:
                   SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
                   MAX(CASE WHEN status='done' THEN updated_at END) AS last_done_at,
                   COALESCE(SUM(CASE WHEN status='done' THEN size_bytes ELSE 0 END), 0) AS bytes
-                FROM episodes WHERE album_id=?
+                FROM j_episodes WHERE album_id=?
             ''', (album_id,)).fetchone()
             return {
                 'done': row['done'] or 0,
@@ -224,15 +343,20 @@ class StateDB:
                 'downloaded_bytes': row['bytes'] or 0,
             }
 
-    def reset_failed(self, album_id: int | None = None) -> int:
+    def reset_failed(self, site_name: str | None = None,
+                     data_id: int | None = None) -> int:
+        """Drop failed episode rows; site/data_id narrow it to one album."""
+        clauses = ["status='failed'"]
+        params: list = []
+        if site_name is not None:
+            clauses.append('album_id IN (SELECT id FROM j_albums WHERE site_name=?)')
+            params.append(site_name)
+        if data_id is not None:
+            clauses.append('album_id IN (SELECT id FROM j_albums WHERE data_id=?)')
+            params.append(data_id)
         with self._lock:
-            if album_id is not None:
-                cur = self.conn.execute(
-                    "DELETE FROM episodes WHERE album_id=? AND status='failed'",
-                    (album_id,))
-            else:
-                cur = self.conn.execute(
-                    "DELETE FROM episodes WHERE status='failed'")
+            cur = self.conn.execute(
+                'DELETE FROM j_episodes WHERE ' + ' AND '.join(clauses), params)
             self.conn.commit()
             return cur.rowcount
 

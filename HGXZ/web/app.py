@@ -20,6 +20,7 @@ STATIC_DIR = Path(__file__).parent / 'static'
 _state_db: StateDB | None = None
 _log_buffer: LogBuffer | None = None
 _archiver_ref: list = []
+_metadata_only = False
 _sync_status: dict = {'running': False, 'last_sync': None, 'last_error': None}
 # Shared by the scheduled loop (cli.run_daemon) and every WebUI trigger so two
 # syncs can never run at once -- they would download the same episode into the
@@ -49,11 +50,13 @@ def mark_sync_finished() -> None:
     _sync_status['last_sync'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
 
-def set_shared_state(state: StateDB, log_buf: LogBuffer, archiver_holder: list) -> None:
-    global _state_db, _log_buffer, _archiver_ref
+def set_shared_state(state: StateDB, log_buf: LogBuffer, archiver_holder: list,
+                     metadata_only: bool = False) -> None:
+    global _state_db, _log_buffer, _archiver_ref, _metadata_only
     _state_db = state
     _log_buffer = log_buf
     _archiver_ref = archiver_holder
+    _metadata_only = metadata_only
 
 
 @asynccontextmanager
@@ -83,29 +86,54 @@ def create_app() -> FastAPI:
         category: str | None = Query(None),
         status: str | None = Query(None),
         search: str | None = Query(None),
+        origin: str | None = Query(None),
+        page: int | None = Query(None, ge=1),
+        page_size: int = Query(40, ge=1, le=200),
     ):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        return _state_db.all_albums(category=category, status=status, search=search)
+        filters = dict(category=category, status=status, search=search,
+                       origin=origin)
+        if page is None:
+            # Unpaginated form kept for the dashboard aggregates.
+            return _state_db.all_albums(**filters)
+        total = _state_db.count_albums(**filters)
+        items = _state_db.all_albums(limit=page_size,
+                                     offset=(page - 1) * page_size, **filters)
+        return {'items': items, 'total': total, 'page': page,
+                'page_size': page_size,
+                'pages': max(1, (total + page_size - 1) // page_size)}
 
-    @app.get('/api/albums/{album_id}')
-    async def album_detail(album_id: int):
+    @app.post('/api/albums/{site_name}/{data_id}/subscribe')
+    async def set_album_subscribe(site_name: str, data_id: int,
+                                  subscribe: bool = Query(...)):
+        """Toggle the local subscription flag; automatic syncs download only
+        subscribed albums."""
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        result = _state_db.album_with_episodes(album_id)
+        if not _state_db.set_subscribe(site_name, data_id, subscribe):
+            return JSONResponse({'error': 'not found'}, 404)
+        return {'site_name': site_name, 'data_id': data_id,
+                'subscribe': subscribe}
+
+    @app.get('/api/albums/{site_name}/{data_id}')
+    async def album_detail(site_name: str, data_id: int):
+        if not _state_db:
+            return JSONResponse({'error': 'not ready'}, 503)
+        result = _state_db.album_with_episodes(site_name, data_id)
         if not result:
             return JSONResponse({'error': 'not found'}, 404)
-        result.update(_state_db.episode_stats(album_id))
+        result.update(_state_db.episode_stats(int(result['id'])))
         directory = result.get('directory') or ''
         result['poster_available'] = bool(directory) and (Path(directory) / 'poster.jpg').is_file()
         return result
 
-    @app.get('/api/albums/{album_id}/poster')
-    async def album_poster(album_id: int):
+    @app.get('/api/albums/{site_name}/{data_id}/poster')
+    async def album_poster(site_name: str, data_id: int):
         """Serve the scraped poster so the library list can show real covers."""
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        row = _state_db.album_row(album_id)
+        row = _state_db.album_row(site_name, data_id)
         if not row or not row['directory']:
             return JSONResponse({'error': 'not found'}, 404)
         poster = Path(row['directory']) / 'poster.jpg'
@@ -137,20 +165,24 @@ def create_app() -> FastAPI:
         return True
 
     @app.post('/api/sync')
-    async def trigger_sync(album_id: int | None = None):
+    async def trigger_sync(site: str | None = None,
+                           album_id: int | None = None):
         if not _archiver_ref:
             return JSONResponse({'error': 'not ready'}, 503)
         archiver = _archiver_ref[0]
-        if not _start_background('manual-sync',
-                                 lambda: archiver.scan(only_id=album_id)):
+        if not _start_background(
+                'manual-sync',
+                lambda: archiver.scan(only_id=album_id, only_site=site,
+                                      metadata_only=_metadata_only)):
             return JSONResponse({'error': '同步正在进行中'}, 409)
-        return {'status': 'started', 'album_id': album_id}
+        return {'status': 'started', 'site': site, 'album_id': album_id}
 
     @app.post('/api/retry-failed')
-    async def retry_failed(album_id: int | None = None):
+    async def retry_failed(site: str | None = None,
+                           album_id: int | None = None):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        count = _state_db.reset_failed(album_id)
+        count = _state_db.reset_failed(site, album_id)
         return {'reset': count}
 
     @app.post('/api/scan-existing')
@@ -182,10 +214,17 @@ def create_app() -> FastAPI:
             return JSONResponse({'error': 'not ready'}, 503)
         archiver = _archiver_ref[0]
         return {
-            'base_url': archiver.client.base_url,
-            'base_urls': archiver.client.base_urls,
+            'sites': [
+                {
+                    'name': site.name,
+                    'studio': site.studio,
+                    'base_url': site.base_url,
+                    'base_urls': site.base_urls,
+                    'categories': [c.name for c in site.categories],
+                }
+                for site in archiver.sites
+            ],
             'media_root': str(archiver.root),
-            'categories': [c['name'] for c in archiver.config['site']['categories']],
             'retries': archiver.retries,
             'minimum_duration': archiver.minimum_duration,
             'recheck_days': archiver.recheck_days,

@@ -124,6 +124,51 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .progress .ok{height:100%;background:var(--green);transition:width .3s}
 .progress .bad{height:100%;background:var(--red);transition:width .3s}
 
+/* ---------- Poster wall ---------- */
+.poster-grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:16px}
+.poster-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+  overflow:hidden;cursor:pointer;display:flex;flex-direction:column;
+  transition:transform .15s,border-color .15s,box-shadow .15s}
+.poster-card:hover{transform:translateY(-3px);border-color:var(--accent-dim);box-shadow:var(--shadow)}
+.poster-img{position:relative;aspect-ratio:3/4;background:var(--card2);overflow:hidden}
+.poster-img img{width:100%;height:100%;object-fit:cover;display:block}
+.poster-ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
+  font-size:2.1em;color:var(--text3)}
+.poster-badge{position:absolute;left:8px;top:8px;padding:2px 7px;border-radius:5px;
+  font-size:.68em;font-weight:700;backdrop-filter:blur(6px)}
+.poster-badge.origin{background:rgba(168,85,247,.85);color:#fff}
+.poster-status{position:absolute;left:8px;bottom:10px;padding:2px 7px;border-radius:5px;
+  font-size:.68em;font-weight:700;background:rgba(10,12,17,.72);backdrop-filter:blur(6px)}
+.poster-status.done{color:#4ade80}
+.poster-status.ongoing{color:#fbbf24}
+.poster-status.failed{color:#fca5a5}
+.poster-status.idle{color:var(--text2)}
+.sub-btn{position:absolute;right:8px;top:8px;width:30px;height:30px;border-radius:50%;
+  border:1px solid rgba(255,255,255,.28);background:rgba(10,12,17,.66);color:#fbbf24;
+  cursor:pointer;font-size:1em;line-height:1;display:flex;align-items:center;justify-content:center;
+  backdrop-filter:blur(6px);transition:background .15s,color .15s}
+.sub-btn:hover{background:rgba(245,158,11,.25)}
+.sub-btn.on{background:var(--accent);color:#1a1200;border-color:transparent}
+.poster-progress{position:absolute;left:0;right:0;bottom:0;height:4px;display:flex;
+  background:rgba(0,0,0,.55)}
+.poster-progress .ok{height:100%;background:var(--green)}
+.poster-progress .bad{height:100%;background:var(--red)}
+.poster-body{padding:10px 12px 12px;min-width:0}
+.poster-title{font-size:.85em;font-weight:600;line-height:1.35;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+  min-height:2.7em}
+.poster-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;
+  font-size:.72em;color:var(--text2)}
+.pager{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;
+  margin:22px 0 6px}
+.pager .page-info{font-size:.82em;color:var(--text2);min-width:96px;text-align:center}
+.pager button{min-width:34px;height:34px;padding:0 10px;border-radius:var(--radius-sm);
+  border:1px solid var(--border);background:var(--card);color:var(--text2);cursor:pointer;
+  font-size:.82em;transition:background .15s,color .15s,border-color .15s}
+.pager button:hover:not(:disabled){background:var(--card2);color:var(--text);border-color:var(--accent-dim)}
+.pager button:disabled{opacity:.4;cursor:not-allowed}
+.pager button.active{background:var(--accent);color:#1a1200;border-color:transparent;font-weight:700}
+
 /* ---------- Tags ---------- */
 .tag{display:inline-block;padding:2px 8px;border-radius:5px;font-size:.72em;font-weight:600;
   white-space:nowrap;line-height:1.5}
@@ -133,6 +178,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .tag-info{background:var(--blue-dim);color:#93c5fd}
 .tag-mute{background:var(--card2);color:var(--text2)}
 .tag-purple{background:#2a1a3d;color:#d8b4fe}
+.tag-origin{background:#3a2a08;color:#fcd34d}
 
 /* ---------- Detail ---------- */
 .detail-head{display:grid;grid-template-columns:120px minmax(0,1fr);gap:18px;align-items:start}
@@ -188,6 +234,14 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .toast.err{border-color:#5c2222;background:#2a1616}
 .hint{font-size:.74em;color:var(--text3);margin-top:8px;line-height:1.7}
 
+/* ---------- Responsive grid ---------- */
+@media(max-width:1100px){
+  .poster-grid{grid-template-columns:repeat(6,minmax(0,1fr));gap:14px}
+}
+@media(max-width:820px){
+  .poster-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+}
+
 /* ---------- Mobile ---------- */
 @media(max-width:640px){
   body{font-size:14px}
@@ -198,6 +252,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   .album-item{grid-template-columns:44px minmax(0,1fr);gap:12px}
   .album-item .album-right{grid-column:1/-1;text-align:left;min-width:0}
   .cover{width:44px;height:60px}
+  .poster-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .detail-head{grid-template-columns:80px minmax(0,1fr);gap:14px}
   .detail-cover{width:80px}
   .ep-grid{grid-template-columns:1fr}
@@ -262,15 +317,21 @@ header .container{display:flex;align-items:center;justify-content:space-between;
         <select class="select" id="filter-status">
           <option value="">全部状态</option>
           <option value="done">已完成</option>
-          <option value="downloading">下载中</option>
+          <option value="downloading">未完成</option>
           <option value="failed">有失败</option>
+        </select>
+        <select class="select" id="filter-origin">
+          <option value="">全部来源</option>
+          <option value="original">原创</option>
+          <option value="non_original">非原创</option>
         </select>
         <span class="spacer"></span>
         <button class="btn btn-danger btn-sm" id="btn-retry-all">🔁 重试全部失败</button>
       </div>
       <div class="sync-meta" id="album-count" style="margin-bottom:10px"></div>
     </div>
-    <div id="album-list" class="album-list"></div>
+    <div id="album-list" class="poster-grid"></div>
+    <div id="album-pager" class="pager"></div>
     <div id="album-detail"></div>
   </div>
 
@@ -314,8 +375,15 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 <script>
 'use strict';
 const API = '';
-let ws = null, currentAlbumId = null, debounceTimer = null;
-let allLogs = [], albumCache = [];
+let ws = null, currentAlbum = null, debounceTimer = null;
+
+// Album identity is (site_name, data_id): sites use independent ID spaces, so
+// a bare numeric ID is ambiguous in the API routes.
+function albumPath(a){
+  return '/api/albums/' + encodeURIComponent(a.site_name) + '/' + a.data_id;
+}
+let allLogs = [], albumCache = [], albumPage = 1;
+const ALBUM_PAGE_SIZE = 40;
 
 /* ---------------- helpers ---------------- */
 function esc(v){ const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML; }
@@ -394,6 +462,8 @@ async function loadDashboard(){
         <div class="sub">${sizeHint}</div></div>
       <div class="stat amber"><div class="value">${d.complete_albums || 0}</div><div class="label">完整专辑</div>
         <div class="sub">已完结 ${d.ended_albums || 0} 部</div></div>
+      <div class="stat purple"><div class="value">${d.subscribed_albums || 0}</div><div class="label">已订阅</div>
+        <div class="sub">自动任务只下载这些</div></div>
       <div class="stat red"><div class="value">${d.failed_episodes || 0}</div><div class="label">失败集数</div>
         <div class="sub">${d.failed_episodes ? '可点击重试' : '状态良好'}</div></div>
     `;
@@ -447,8 +517,9 @@ async function loadRecent(){
                      .slice(0, 6);
     if (!done.length) { box.innerHTML = '<div class="empty"><span class="big">📺</span>还没有完整下载的专辑</div>'; return; }
     box.innerHTML = done.map(a => `
-      <div class="album-item" style="margin-bottom:8px" onclick="jumpToAlbum(${a.id})">
-        <img class="cover" loading="lazy" src="/api/albums/${a.id}/poster" alt=""
+      <div class="album-item" style="margin-bottom:8px"
+           data-site="${esc(a.site_name)}" data-id="${a.data_id}" onclick="jumpToAlbum(this)">
+        <img class="cover" loading="lazy" src="${albumPath(a)}/poster" alt=""
              onerror="this.outerHTML='&lt;div class=&quot;cover ph&quot;&gt;🍊&lt;/div&gt;'">
         <div class="album-main">
           <div class="album-title">${esc(a.title)}</div>
@@ -463,9 +534,9 @@ async function loadRecent(){
   } catch(e) { box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
 }
 
-function jumpToAlbum(id){
+function jumpToAlbum(el){
   document.querySelector('.tab[data-page="albums"]').click();
-  setTimeout(() => showDetail(id), 60);
+  setTimeout(() => showDetail(el), 60);
 }
 
 function updateSync(sync){
@@ -483,80 +554,136 @@ function updateSync(sync){
 
 /* ---------------- albums ---------------- */
 document.getElementById('filter-search').addEventListener('input', () => {
-  clearTimeout(debounceTimer); debounceTimer = setTimeout(loadAlbums, 280);
+  clearTimeout(debounceTimer); debounceTimer = setTimeout(() => loadAlbums(1), 280);
 });
-document.getElementById('filter-category').addEventListener('change', loadAlbums);
-document.getElementById('filter-status').addEventListener('change', loadAlbums);
+document.getElementById('filter-category').addEventListener('change', () => loadAlbums(1));
+document.getElementById('filter-status').addEventListener('change', () => loadAlbums(1));
+document.getElementById('filter-origin').addEventListener('change', () => loadAlbums(1));
 
-async function loadAlbums(){
-  if (currentAlbumId !== null) return;
+function posterCard(a){
+  const total = a.episode_count || 0;
+  const done = a.done_count || 0;
+  const failed = a.failed_count || 0;
+  const shown = total || (done + failed);
+  const pct = pctOf(done, shown);
+  const doneW = shown ? Math.min(100, done / shown * 100) : 0;
+  const badW = shown ? Math.min(100 - doneW, failed / shown * 100) : 0;
+  const complete = total > 0 && done >= total;
+  const subbed = !!a.subscribe;
+  // Automatic syncs only download subscribed albums, so an incomplete album
+  // is not "downloading" unless the user subscribed it.
+  let cls = 'idle', label = '未订阅';
+  if (failed > 0) { cls = 'failed'; label = '有失败'; }
+  else if (complete) { cls = 'done'; label = a.ended ? '已完成' : '已下全'; }
+  else if (subbed) { cls = 'ongoing'; label = '待下载'; }
+  else if (done > 0) { label = '部分下载'; }
+  return `
+    <div class="poster-card" data-site="${esc(a.site_name)}" data-id="${a.data_id}"
+         onclick="showDetail(this)" title="${esc(a.title)}">
+      <div class="poster-img">
+        <img loading="lazy" src="${albumPath(a)}/poster" alt=""
+             onerror="this.outerHTML='&lt;div class=&quot;poster-ph&quot;&gt;🍊&lt;/div&gt;'">
+        ${a.origin_site ? '<span class="poster-badge origin">原创</span>' : ''}
+        <button class="sub-btn ${subbed ? 'on' : ''}"
+                data-site="${esc(a.site_name)}" data-id="${a.data_id}" data-sub="${subbed ? 1 : 0}"
+                title="${subbed ? '取消订阅' : '订阅（自动任务只下载已订阅专辑）'}"
+                onclick="event.stopPropagation();toggleSubscribe(this)">${subbed ? '★' : '☆'}</button>
+        <span class="poster-status ${cls}">${label}</span>
+        <div class="poster-progress">
+          <div class="ok" style="width:${doneW}%"></div>
+          <div class="bad" style="width:${badW}%"></div>
+        </div>
+      </div>
+      <div class="poster-body">
+        <div class="poster-title">${esc(a.title)}</div>
+        <div class="poster-meta">
+          <span>${esc(a.category)}</span>
+          <span>${done}/${total || shown} 集</span>
+          <span>${pct}%</span>
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderPager(data){
+  const box = document.getElementById('album-pager');
+  const pages = data.pages || 1, page = data.page || 1;
+  if (pages <= 1) { box.innerHTML = ''; return; }
+  const win = 2;
+  const nums = [];
+  for (let p = Math.max(1, page - win); p <= Math.min(pages, page + win); p++) nums.push(p);
+  const btn = (p, label, disabled) =>
+    `<button class="${p === page ? 'active' : ''}" ${disabled ? 'disabled' : ''}
+             onclick="loadAlbums(${p})">${label}</button>`;
+  box.innerHTML =
+    btn(1, '«', page === 1) +
+    btn(page - 1, '‹', page === 1) +
+    (nums[0] > 1 ? '<button disabled>…</button>' : '') +
+    nums.map(p => btn(p, p)).join('') +
+    (nums[nums.length - 1] < pages ? '<button disabled>…</button>' : '') +
+    btn(page + 1, '›', page === pages) +
+    btn(pages, '»', page === pages) +
+    `<span class="page-info">第 ${page} / ${pages} 页</span>`;
+}
+
+async function loadAlbums(page){
+  if (currentAlbum !== null) return;
+  if (!page) page = albumPage || 1;
   const params = new URLSearchParams();
   const cat = document.getElementById('filter-category').value;
   const status = document.getElementById('filter-status').value;
+  const origin = document.getElementById('filter-origin').value;
   const search = document.getElementById('filter-search').value.trim();
   if (cat) params.set('category', cat);
   if (status) params.set('status', status);
+  if (origin) params.set('origin', origin);
   if (search) params.set('search', search);
+  params.set('page', page);
+  params.set('page_size', ALBUM_PAGE_SIZE);
 
   const list = document.getElementById('album-list');
   try {
     const data = await api('/api/albums?' + params.toString());
-    albumCache = data;
-    document.getElementById('album-count').textContent = `共 ${data.length} 部专辑`;
-    if (!data.length) {
+    albumPage = data.page || page;
+    albumCache = data.items || [];
+    document.getElementById('album-count').textContent =
+      `共 ${data.total || 0} 部专辑 · 第 ${albumPage}/${data.pages || 1} 页 · 自动任务仅下载已订阅（★）专辑`;
+    renderPager(data);
+    if (!albumCache.length) {
       list.innerHTML = '<div class="empty"><span class="big">🔍</span>没有符合条件的专辑</div>';
       return;
     }
-    list.innerHTML = data.map(a => {
-      const total = a.episode_count || 0;
-      const done = a.done_count || 0;
-      const failed = a.failed_count || 0;
-      const shown = total || (done + failed);
-      const pct = pctOf(done, shown);
-      const doneW = shown ? Math.min(100, done / shown * 100) : 0;
-      const badW = shown ? Math.min(100 - doneW, failed / shown * 100) : 0;
-      const complete = total > 0 && done >= total;
-      let tag = '<span class="tag tag-ongoing">下载中</span>';
-      if (failed > 0) tag = '<span class="tag tag-failed">有失败</span>';
-      else if (complete && a.ended) tag = '<span class="tag tag-done">已完成</span>';
-      else if (complete) tag = '<span class="tag tag-done">已下全</span>';
-      return `
-        <div class="album-item" onclick="showDetail(${a.id})">
-          <img class="cover" loading="lazy" src="/api/albums/${a.id}/poster" alt=""
-               onerror="this.outerHTML='&lt;div class=&quot;cover ph&quot;&gt;🍊&lt;/div&gt;'">
-          <div class="album-main">
-            <div class="album-title">${esc(a.title)}</div>
-            <div class="album-meta">
-              <span class="tag tag-mute">${esc(a.category)}</span>
-              <span>${done}/${total || shown} 集</span>
-              ${tag}
-              <span class="sync-meta">${esc(relTime(a.last_checked_at))}</span>
-            </div>
-          </div>
-          <div class="album-right">
-            <div class="album-pct">${pct}%</div>
-            <div class="progress">
-              <div class="ok" style="width:${doneW}%"></div>
-              <div class="bad" style="width:${badW}%"></div>
-            </div>
-          </div>
-        </div>`;
-    }).join('');
+    list.innerHTML = albumCache.map(posterCard).join('');
   } catch(e) {
+    document.getElementById('album-pager').innerHTML = '';
     list.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
   }
 }
 
-async function showDetail(albumId){
-  currentAlbumId = albumId;
+async function toggleSubscribe(el, refreshDetail){
+  const site = el.dataset.site, id = el.dataset.id;
+  const next = el.dataset.sub !== '1';
+  try {
+    const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/subscribe?subscribe=${next ? 'true' : 'false'}`,
+                        {method: 'POST'});
+    toast(r.subscribe ? '已订阅，自动任务会下载该专辑' : '已取消订阅，自动任务将跳过该专辑');
+    if (refreshDetail) showDetail({dataset: {site, id}});
+    else loadAlbums();
+  } catch(e) { toast('操作失败：' + e.message, true); }
+}
+
+async function showDetail(el){
+  const site = el.dataset.site, albumId = el.dataset.id;
+  currentAlbum = {site, id: albumId};
   document.getElementById('albums-toolbar').style.display = 'none';
   document.getElementById('album-list').style.display = 'none';
+  document.getElementById('album-pager').style.display = 'none';
   const box = document.getElementById('album-detail');
   box.style.display = 'block';
   box.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
 
   try {
-    const a = await api('/api/albums/' + albumId);
+    const a = await api('/api/albums/' + encodeURIComponent(site) + '/' + albumId);
     const episodes = a.episodes || [];
     const total = Math.max(a.episode_count || 0, episodes.length);
     const done = a.done_count || 0;
@@ -589,13 +716,14 @@ async function showDetail(albumId){
           <button class="back-btn" onclick="backToList()">← 返回列表</button>
           <div class="detail-head">
             ${a.poster_available
-              ? `<img class="detail-cover" src="/api/albums/${a.id}/poster" alt=""
+              ? `<img class="detail-cover" src="${albumPath(a)}/poster" alt=""
                      onerror="this.outerHTML='&lt;div class=&quot;detail-cover ph&quot;&gt;🍊&lt;/div&gt;'">`
               : '<div class="detail-cover ph">🍊</div>'}
             <div style="min-width:0">
               <div class="detail-title">${esc(a.title)}</div>
               <div class="album-meta" style="margin-top:8px">
                 <span class="tag tag-mute">${esc(a.category)}</span>
+                <span class="tag ${a.origin_site ? 'tag-origin' : 'tag-mute'}">${a.origin_site ? '原创' : '非原创'}</span>
                 <span class="tag ${a.ended ? 'tag-purple' : 'tag-info'}">${a.ended ? '已完结' : '连载中'}</span>
                 <span class="tag ${failed ? 'tag-failed' : 'tag-done'}">${done}/${total} 集 · ${pct}%</span>
               </div>
@@ -604,15 +732,17 @@ async function showDetail(albumId){
                 <div class="bad" style="width:${total ? failed / total * 100 : 0}%"></div>
               </div>
               <dl class="kv">
-                <dt>专辑 ID</dt><dd>huangguo-${a.id}</dd>
+                <dt>站点 / ID</dt><dd>${esc(a.site_name)}-${a.data_id}</dd>
+                <dt>原创来源</dt><dd>${a.origin_site ? esc(a.origin_site) : '非原创'}</dd>
                 <dt>已下载容量</dt><dd>${fmtBytes(a.downloaded_bytes)}</dd>
                 <dt>最近下载</dt><dd>${esc(fmtTime(a.last_done_at))}</dd>
                 <dt>待下载 / 失败</dt><dd>${missing} 集 / ${failed} 集</dd>
                 <dt>存储路径</dt><dd>${esc(a.directory || '-')}</dd>
               </dl>
               <div class="detail-actions">
-                <button class="btn btn-primary btn-sm" onclick="syncAlbum(${a.id})">🔄 同步此专辑</button>
-                <button class="btn btn-danger btn-sm" onclick="retryAlbum(${a.id})">🔁 重置失败</button>
+                <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${a.data_id}" onclick="syncAlbum(this)">🔄 同步此专辑</button>
+                <button class="btn btn-ghost btn-sm" data-site="${esc(a.site_name)}" data-id="${a.data_id}" data-sub="${a.subscribe ? 1 : 0}" onclick="toggleSubscribe(this, true)">${a.subscribe ? '★ 已订阅' : '☆ 订阅'}</button>
+                <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${a.data_id}" onclick="retryAlbum(this)">🔁 重置失败</button>
               </div>
             </div>
           </div>
@@ -627,17 +757,18 @@ async function showDetail(albumId){
 }
 
 function backToList(){
-  currentAlbumId = null;
+  currentAlbum = null;
   document.getElementById('album-detail').style.display = 'none';
   document.getElementById('album-detail').innerHTML = '';
   document.getElementById('album-list').style.display = '';
+  document.getElementById('album-pager').style.display = '';
   document.getElementById('albums-toolbar').style.display = '';
   loadAlbums();
 }
 
 /* ---------------- actions ---------------- */
 document.getElementById('btn-sync').addEventListener('click', async () => {
-  if (!confirm('确定立即开始全量同步？将遍历所有分类并下载新增剧集。')) return;
+  if (!confirm('确定立即开始全量同步？将遍历所有分类，并下载已订阅专辑的新增剧集。')) return;
   try {
     const r = await api('/api/sync', {method: 'POST'});
     toast('同步已开始' + (r.album_id ? '（专辑 ' + r.album_id + '）' : ''));
@@ -660,18 +791,22 @@ document.getElementById('btn-retry-all').addEventListener('click', async () => {
     loadAlbums();
   } catch(e) { toast('操作失败：' + e.message, true); }
 });
-async function syncAlbum(id){
+async function syncAlbum(el){
+  const site = el.dataset.site, id = el.dataset.id;
   try {
-    await api('/api/sync?album_id=' + id, {method: 'POST'});
+    await api('/api/sync?site=' + encodeURIComponent(site) + '&album_id=' + id,
+              {method: 'POST'});
     toast('该专辑同步已开始');
     updateSync({running: true, last_sync: null, last_error: null});
   } catch(e) { toast('启动失败：' + e.message, true); }
 }
-async function retryAlbum(id){
+async function retryAlbum(el){
+  const site = el.dataset.site, id = el.dataset.id;
   try {
-    const r = await api('/api/retry-failed?album_id=' + id, {method: 'POST'});
+    const r = await api('/api/retry-failed?site=' + encodeURIComponent(site) + '&album_id=' + id,
+                        {method: 'POST'});
     toast('已重置 ' + r.reset + ' 条失败记录');
-    showDetail(id);
+    showDetail(el);
   } catch(e) { toast('操作失败：' + e.message, true); }
 }
 
@@ -747,11 +882,16 @@ async function loadSettings(){
   const dl = document.getElementById('settings-kv');
   try {
     const s = await api('/api/settings');
+    const siteRows = [];
+    (s.sites || []).forEach(x => {
+      siteRows.push([`站点 ${x.name}`, x.studio]);
+      siteRows.push([`主站地址 (${x.name})`, x.base_url]);
+      siteRows.push([`线路 / 备用域名 (${x.name})`, (x.base_urls || []).slice(1).join('、') || '无']);
+      siteRows.push([`分类 (${x.name})`, (x.categories || []).join('、')]);
+    });
     const rows = [
-      ['主站地址', s.base_url],
-      ['备用域名', (s.base_urls || []).slice(1).join('、') || '无'],
+      ...siteRows,
       ['媒体目录', s.media_root],
-      ['分类', (s.categories || []).join('、')],
       ['单集重试次数', s.retries],
       ['最短有效时长', s.minimum_duration + ' 秒'],
       ['完结复查间隔', s.recheck_days + ' 天'],
@@ -774,7 +914,7 @@ setInterval(async () => {
     if (wasRunning && !s.running) {
       const onAlbums = document.getElementById('page-albums').classList.contains('active');
       const onDash = document.getElementById('page-dashboard').classList.contains('active');
-      if (onAlbums && currentAlbumId === null) loadAlbums();
+      if (onAlbums && currentAlbum === null) loadAlbums();
       if (onDash) loadDashboard();
     }
     wasRunning = !!s.running;

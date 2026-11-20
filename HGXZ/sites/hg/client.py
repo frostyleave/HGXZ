@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+import time
+from html import unescape
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+from ...util import display_url
+
+LOG = logging.getLogger(__name__)
+
+# A request that takes longer than this is worth calling out: it usually means
+# a dead proxy, DNS pollution, or a CDN that stopped responding.
+SLOW_REQUEST_SECONDS = 8.0
+
+# Each site implementation supplies the pages that list its mirror "lines"
+# (线路 01/02/03).  They are resolved before every task: the first line becomes
+# the primary host, the rest (plus the configured base_url) are failover
+# candidates.
+LINE_PAGE_TIMEOUT = 10.0
+LINE_TEXT_RE = re.compile(r'线路\s*0?([1-9]\d*)')
+LINE_TAG_RE = re.compile(r'<(a|option|button)\b([^>]*)>(.*?)</\1\s*>',
+                         re.IGNORECASE | re.DOTALL)
+# Some home pages render each mirror as an <article> whose label and URL live
+# in sibling elements instead of inside the anchor.
+LINE_ARTICLE_RE = re.compile(r'<article\b([^>]*)>(.*?)</article\s*>',
+                             re.IGNORECASE | re.DOTALL)
+
+
+def _attr(attrs: str, name: str) -> str:
+    match = re.search(
+        rf'(?:^|\s){re.escape(name)}\s*=\s*'
+        r'(?:"([^"]*)"|\'([^\']*)\'|([^\s>"\']+))',
+        attrs, re.IGNORECASE)
+    if not match:
+        return ''
+    return next((value for value in match.groups() if value is not None), '')
+
+
+def _clean_line_url(raw: str) -> str:
+    value = unescape(raw or '').strip()
+    if not value or value.startswith(('#', 'javascript:', 'mailto:', 'data:')):
+        return ''
+    parts = urlsplit(value)
+    if not parts.scheme and parts.query:
+        # A line link may be a redirect such as /jump?url=https%3A%2F%2F...
+        for key in ('url', 'u', 'link', 'target', 'domain', 'redirect'):
+            target = (parse_qs(parts.query).get(key) or [''])[0].strip()
+            if target.startswith(('http://', 'https://')):
+                value = target
+                parts = urlsplit(value)
+                break
+    if value.startswith('//'):
+        value = 'https:' + value
+        parts = urlsplit(value)
+    if parts.scheme not in ('http', 'https') or not parts.netloc:
+        return ''
+    return value.rstrip('/')
+
+
+def parse_line_urls(source: str) -> list[str]:
+    """Extract 「线路 01/02/03」 mirror URLs, ordered by line number."""
+    found: dict[int, str] = {}
+
+    def remember(number: int, url: str) -> None:
+        if number not in found and url:
+            found[number] = url
+
+    for match in LINE_TAG_RE.finditer(source):
+        attrs, inner = match.group(2), match.group(3)
+        label = unescape(re.sub(r'<[^>]+>', ' ', inner))
+        number_match = LINE_TEXT_RE.search(label)
+        if not number_match:
+            # Some templates keep the label in an attribute instead of text.
+            number_match = LINE_TEXT_RE.search(
+                unescape(_attr(attrs, 'title') or _attr(attrs, 'aria-label')))
+        if not number_match:
+            continue
+        url = ''
+        for name in ('href', 'data-href', 'data-url', 'data-domain',
+                     'data-link', 'value'):
+            url = _clean_line_url(_attr(attrs, name))
+            if url:
+                break
+        if not url:
+            inline = re.search(r'https?://[^\s"\'<>]+', attrs, re.IGNORECASE)
+            url = _clean_line_url(inline.group(0)) if inline else ''
+        remember(int(number_match.group(1)), url)
+
+    if not found:
+        for match in LINE_ARTICLE_RE.finditer(source):
+            inner = match.group(2)
+            number_match = LINE_TEXT_RE.search(
+                unescape(re.sub(r'<[^>]+>', ' ', inner)))
+            if not number_match:
+                continue
+            url = ''
+            href = re.search(r'href=["\']([^"\']+)["\']', inner, re.IGNORECASE)
+            if href:
+                url = _clean_line_url(href.group(1))
+            if not url:
+                domain = re.search(
+                    r'class=["\'][^"\']*(?:line__domain|domain)[^"\']*["\'][^>]*>\s*([^<\s]+)',
+                    inner, re.IGNORECASE)
+                if domain:
+                    url = _clean_line_url(domain.group(1))
+            remember(int(number_match.group(1)), url)
+
+    if not found:
+        # Last resort: plain text such as "线路 01 https://..." (or reversed).
+        for pattern, number_group, url_group in (
+            (r'线路\s*0?([1-9]\d*)[^0-9]{0,160}?(https?://[^\s"\'<>]+)', 1, 2),
+            (r'(https?://[^\s"\'<>]+)[^0-9]{0,160}?线路\s*0?([1-9]\d*)', 2, 1),
+        ):
+            for match in re.finditer(pattern, source, re.IGNORECASE):
+                remember(int(match.group(number_group)),
+                         _clean_line_url(match.group(url_group)))
+
+    return [found[number] for number in sorted(found)]
+
+
+class HgClient:
+    """HTTP client shared by every ``hg-*`` platform site.
+
+    Handles line resolution/failover, throttled requests, playback URLs and
+    cover URLs.  Site-specific values (base URL, line pages, playback API
+    support) are passed in by the site implementation.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        request_interval: float = 2.0,
+        timeout: int = 30,
+        *,
+        line_pages: tuple[str, ...] = (),
+        use_playback_api: bool = True,
+    ):
+        self.configured_base_url = (base_url or '').rstrip('/')
+        if not self.configured_base_url:
+            raise ValueError('at least one site base URL is required')
+        self.base_urls = [self.configured_base_url]
+        self.base_url = self.configured_base_url
+        self.request_interval = request_interval
+        self.timeout = timeout
+        self.line_pages = line_pages
+        self.use_playback_api = use_playback_api
+        self.last_request = 0.0
+        self.user_agent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36'
+        self._backup_requests = 0
+
+    def _throttle(self) -> None:
+        wait = self.request_interval - (time.monotonic() - self.last_request)
+        if wait > 0:
+            wait += random.uniform(0, min(0.25, self.request_interval / 4))
+            LOG.debug('请求限速: 等待 %.2f 秒', wait)
+            time.sleep(wait)
+
+    def _fetch_direct(self, url: str) -> str:
+        """Fetch a line-list page without going through the line failover."""
+        self._throttle()
+        req = Request(url, headers={'User-Agent': self.user_agent,
+                                    'Referer': url})
+        try:
+            with urlopen(req, timeout=min(self.timeout, LINE_PAGE_TIMEOUT)) as response:
+                charset = response.headers.get_content_charset() or 'utf-8'
+                body = response.read()
+        finally:
+            self.last_request = time.monotonic()
+        return body.decode(charset, errors='replace')
+
+    def refresh_lines(self) -> list[str]:
+        """Resolve 线路 01/02/03 before a task and make the first one primary.
+
+        The remaining lines and the configured base_url stay in ``base_urls``
+        as failover candidates.  When neither page yields a line, the
+        configured base_url keeps being used.
+        """
+        lines: list[str] = []
+        for page in self.line_pages:
+            try:
+                source = self._fetch_direct(page)
+            except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as exc:
+                LOG.warning('线路页请求失败 %s: %s', page, exc)
+                continue
+            parsed = parse_line_urls(source)
+            if parsed:
+                LOG.info('线路解析成功 %s: %s', page, ', '.join(parsed))
+                lines = parsed
+                break
+            LOG.warning('线路页未解析到线路: %s', page)
+        if not lines:
+            LOG.warning('未解析到线路，继续使用 base_url: %s',
+                        self.configured_base_url)
+            return []
+        self.base_urls = list(dict.fromkeys([*lines, self.configured_base_url]))
+        self.base_url = self.base_urls[0]
+        self._backup_requests = 0
+        LOG.info('当前线路: %s；备用: %s', self.base_url,
+                 ', '.join(self.base_urls[1:]) or '无')
+        return lines
+
+    def _candidates(self, is_absolute: bool) -> list[str | None]:
+        if is_absolute:
+            return [None]
+        candidates = [self.base_url, *[url for url in self.base_urls if url != self.base_url]]
+        if self.base_url != self.base_urls[0]:
+            # After a failover, probe the primary host now and then so a
+            # transient outage does not pin us to a backup forever.
+            self._backup_requests += 1
+            if self._backup_requests >= 20:
+                self._backup_requests = 0
+                candidates = [self.base_urls[0], self.base_url, *[url for url in self.base_urls if url not in (self.base_urls[0], self.base_url)]]
+        return candidates
+
+    def _request(self, method: str, path: str, *, data: bytes | None = None, headers: dict | None = None) -> bytes:
+        self._throttle()
+        is_absolute = path.startswith('http')
+        candidates = self._candidates(is_absolute)
+        last_error: Exception | None = None
+        try:
+            for index, candidate in enumerate(candidates):
+                url = path if is_absolute else candidate + path
+                referer = self.base_url + '/' if is_absolute else candidate + '/'
+                request_headers = {'User-Agent': self.user_agent, 'Referer': referer}
+                request_headers.update(headers or {})
+                req = Request(url, method=method, data=data, headers=request_headers)
+                label = display_url(url)
+                if index:
+                    LOG.info('%s %s 请求中 (备用线路 %d/%d)', method, label,
+                             index + 1, len(candidates))
+                else:
+                    LOG.info('%s %s 请求中', method, label)
+                started = time.monotonic()
+                try:
+                    with urlopen(req, timeout=self.timeout) as response:
+                        body = response.read()
+                        status = getattr(response, 'status', None)
+                    elapsed = time.monotonic() - started
+                    LOG.info('%s %s -> %s, %d 字节, 用时 %.2f 秒',
+                             method, label, status, len(body), elapsed)
+                    if elapsed >= SLOW_REQUEST_SECONDS:
+                        LOG.warning('%s %s 响应较慢: 用时 %.1f 秒', method, label, elapsed)
+                    if candidate and candidate != self.base_url:
+                        LOG.warning('site base URL switched to: %s', candidate)
+                        self.base_url = candidate
+                        self._backup_requests = 0
+                    return body
+                except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
+                    elapsed = time.monotonic() - started
+                    last_error = error
+                    LOG.warning('%s %s 失败 (用时 %.2f 秒): %s', method, label, elapsed, error)
+                    if is_absolute or index == len(candidates) - 1:
+                        raise
+                    LOG.warning('尝试下一个站点: %s', candidates[index + 1])
+            raise last_error or RuntimeError('site request failed')
+        finally:
+            self.last_request = time.monotonic()
+
+    def get_text(self, path: str) -> str:
+        return self._request('GET', path).decode('utf-8', errors='replace')
+
+    def get_bytes(self, url: str) -> bytes:
+        return self._request('GET', url)
+
+    def play_url(self, album_id: int, episode: int) -> str:
+        # The site now serves the playable manifest from
+        # POST /api/videos/<id>/episodes/<ep>/playback (data.streams.main).
+        # The legacy GET /api/videos/<id>/play still answers status=1 but
+        # responds with an empty video_url, so try the new endpoint first and
+        # fall back to the old one for mirrors that have not switched yet.
+        if self.use_playback_api:
+            try:
+                raw = self._request(
+                    'POST',
+                    f'/api/videos/{int(album_id)}/episodes/{int(episode)}/playback',
+                    data=b'{}',
+                    headers={'Content-Type': 'application/json'},
+                )
+                payload = json.loads(raw)
+                if payload.get('status') == 1:
+                    streams = (payload.get('data') or {}).get('streams') or {}
+                    url = (streams.get('main') or streams.get('hevc') or '').strip()
+                    if url:
+                        return url
+                else:
+                    LOG.warning('playback endpoint returned status=%s msg=%s',
+                                payload.get('status'), payload.get('msg'))
+            except (HTTPError, URLError, TimeoutError, ConnectionError, OSError, ValueError) as error:
+                LOG.warning('playback endpoint failed (%s); falling back to legacy play endpoint', error)
+
+        raw = self._request('GET', f'/api/videos/{int(album_id)}/play?' + urlencode({'ep': int(episode)}))
+        payload = json.loads(raw)
+        if payload.get('status') != 1:
+            raise RuntimeError(payload.get('msg') or 'play endpoint failed')
+        url = ((payload.get('data') or {}).get('video_url') or '').strip()
+        if not url:
+            raise RuntimeError('empty video_url')
+        return url
+
+    def cover_url(self, album_id: int) -> str:
+        body = json.dumps({'items': [{'type': 'video', 'id': int(album_id)}]}, ensure_ascii=False).encode()
+        raw = self._request('POST', '/api/media/covers', data=body, headers={'Content-Type': 'application/json'})
+        payload = json.loads(raw)
+        if payload.get('status') != 1:
+            raise RuntimeError(payload.get('msg') or 'cover endpoint failed')
+        return (((payload.get('data') or {}).get('covers') or {}).get(f'video:{int(album_id)}') or '').strip()
