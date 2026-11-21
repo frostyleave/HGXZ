@@ -23,8 +23,9 @@ class Hub51AI(HgPlatformSite):
     )
     # Detail pages mark originals with the badge "51短剧原创".
     ORIGIN_BADGES = ('51短剧原创',)
-    # /api/videos/category/<slug>?sort=hot_window&is_original=0&size=27&page=N
+    # /api/videos/category/<slug>?sort=hot_window&is_original=0&size=100&page=N
     CATEGORY_API = '/api/videos/category/{slug}'
+    CATEGORY_SORT = 'hot_window'
     # POST .../episodes/<ep>/playback returns 404 here; only the legacy
     # GET /api/videos/<id>/play?ep= endpoint works.
     USE_PLAYBACK_API = False

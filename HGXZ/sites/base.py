@@ -25,10 +25,15 @@ class AlbumRef:
     ``is_original``).  ``None`` means the source does not expose one, and the
     adapter falls back to the detail page badge.  The ranking flag wins when
     present: some original shows carry no badge on the detail page.
+
+    ``album`` is the full metadata when the ranking itself already carries it
+    (the category JSON API does).  The pipeline then skips the detail-page
+    request entirely; ``None`` means the adapter must fetch ``fetch_album``.
     """
 
     id: int
     is_origin: bool | None = None
+    album: Album | None = None
 
 
 class IAiShortVideoSite(ABC):

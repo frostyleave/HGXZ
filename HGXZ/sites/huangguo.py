@@ -18,5 +18,10 @@ class HuangGuoAI(HgPlatformSite):
         Category('AI漫剧', '/ai-manju/', 'AI漫剧'),
     )
     ORIGIN_BADGES = ('原创',)
-    CATEGORY_API = None
+    # Same platform as 51hub: the category JSON API returns full album
+    # metadata, so discovery no longer needs the HTML panel.  ``latest``
+    # preserves the ordering of the old ``data-channel-panel="latest"``
+    # scrape; if a mirror lacks the endpoint, discovery falls back to HTML.
+    CATEGORY_API = '/api/videos/category/{slug}'
+    CATEGORY_SORT = 'latest'
     USE_PLAYBACK_API = True

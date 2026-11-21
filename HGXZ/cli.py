@@ -193,14 +193,21 @@ class Archiver:
                             metadata_only: bool = False,
                             max_episodes: int | None = None,
                             is_origin: bool | None = None,
+                            album_hint: Album | None = None,
                             ) -> tuple[dict, Album | None, int | None]:
         """Phase 1: album row, NFO and cover for one site.
 
-        Episode videos are never touched here.  When ``metadata_only`` is set,
-        episode NFOs are written too; otherwise they are produced by
-        :meth:`download_album` next to the video they describe.
+        ``album_hint`` is metadata already carried by the ranking source; when
+        present the detail-page request is skipped.  Episode videos are never
+        touched here.  When ``metadata_only`` is set, episode NFOs are written
+        too; otherwise they are produced by :meth:`download_album` next to the
+        video they describe.
         """
-        album = site.fetch_album(album_id, category, is_origin=is_origin)
+        if album_hint is not None:
+            album = album_hint
+            LOG.info('album=%s [%s] 使用榜单数据，跳过详情页', album.id, album.title)
+        else:
+            album = site.fetch_album(album_id, category, is_origin=is_origin)
         LOG.info('album=%s [%s] 站点=%s 分类=%s, 共 %d 集, %s',
                  album.id, album.title, site.name, album.category,
                  album.episode_count, '已完结' if album.ended else '连载中')
@@ -425,7 +432,8 @@ class Archiver:
                 try:
                     result, album, album_pk = self.sync_album_metadata(
                         site, album_id, category, metadata_only=metadata_only,
-                        max_episodes=max_episodes, is_origin=ref.is_origin)
+                        max_episodes=max_episodes, is_origin=ref.is_origin,
+                        album_hint=ref.album)
                 except Exception as exc:
                     failures += 1
                     LOG.exception('sync album metadata %s (site=%s) failed: %s',

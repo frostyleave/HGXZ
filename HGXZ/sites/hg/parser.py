@@ -79,6 +79,62 @@ def parse_category_panel(source: str) -> tuple[list[int], int | None, bool | Non
     return result, total, _pager_has_next(source)
 
 
+def parse_list_item(item: dict, category: str, site_name: str, *,
+                    is_origin: bool | None = None) -> Album | None:
+    """Build an album from one category-API item.
+
+    The ranking JSON already carries every field the detail page provided
+    (title, description, cover, tags, episode count, finished state and the
+    origin flag), so building an album here avoids one detail-page request per
+    album.  Returns ``None`` when the item lacks the minimum fields, in which
+    case the caller falls back to the detail page.
+    """
+    try:
+        album_id = int(item.get('id') or 0)
+    except (TypeError, ValueError):
+        return None
+    title = str(item.get('title') or '').strip()
+    cover = str(item.get('cover') or '').strip()
+    if not album_id or not title or not cover:
+        return None
+
+    plot = str(item.get('description') or '').strip()
+    raw_tags = item.get('tags')
+    if isinstance(raw_tags, list):
+        tags = [str(tag).strip() for tag in raw_tags if str(tag).strip()]
+    else:
+        tags = [tag.strip() for tag in str(raw_tags or '').split(',') if tag.strip()]
+    if not tags:
+        links = item.get('tag_links')
+        if isinstance(links, list):
+            tags = [str(tag.get('name') or '').strip()
+                    for tag in links if isinstance(tag, dict)]
+            tags = [tag for tag in tags if tag]
+
+    try:
+        episode_count = max(1, int(item.get('episode_count') or 0))
+    except (TypeError, ValueError):
+        episode_count = 1
+
+    # The detail page derived the year from the cover's /upload/YYYYMMDD/
+    # path; the API cover uses the same layout.  Fall back to created_at.
+    year = 0
+    year_match = re.search(r'/upload/(20\d{2})\d{4}/', cover)
+    if year_match:
+        year = int(year_match.group(1))
+    else:
+        created_match = re.match(r'(20\d{2})-', str(item.get('created_at') or ''))
+        if created_match:
+            year = int(created_match.group(1))
+
+    ended = item.get('is_finished')
+    if isinstance(ended, str):
+        ended = ended.strip().lower() in ('1', 'true', 'yes')
+    origin_site = site_name if is_origin else ''
+    return Album(album_id, category, title, plot, year, tags,
+                 episode_count, bool(ended), cover, site_name, origin_site)
+
+
 def _meta(source: str, key: str, attr: str = 'name') -> str:
     pattern = rf'<meta[^>]+{attr}=["\']{re.escape(key)}["\'][^>]+content=["\']([^"\']*)["\']'
     match = re.search(pattern, source, re.IGNORECASE)

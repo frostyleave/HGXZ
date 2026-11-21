@@ -12,7 +12,7 @@ from ...download import download_hls
 from ..base import AlbumRef, Category, IAiShortVideoSite
 from .client import HgClient
 from .cover import decode_cover
-from .parser import parse_category_panel, parse_detail_html
+from .parser import parse_category_panel, parse_detail_html, parse_list_item
 
 LOG = logging.getLogger(__name__)
 
@@ -54,6 +54,12 @@ class HgPlatformSite(IAiShortVideoSite):
     # When set, discovery uses this JSON endpoint with ``{slug}`` substituted;
     # otherwise the category HTML panels are scraped.
     CATEGORY_API: str | None = None
+    # Ordering used by the category API.  ``latest`` matches the ordering of
+    # the HTML ``latest`` panel; ``hot_window`` is the hot ranking.
+    CATEGORY_SORT = 'hot_window'
+    # The API accepts up to 100 items per page on both sites; larger pages
+    # mean fewer ranking requests.
+    CATEGORY_PAGE_SIZE = 100
     # Newer mirrors serve POST .../episodes/<ep>/playback; older ones (51hub)
     # only implement the legacy GET .../play?ep= endpoint.
     USE_PLAYBACK_API = True
@@ -109,13 +115,23 @@ class HgPlatformSite(IAiShortVideoSite):
         return [ref for page in self.discover_pages(category) for ref in page]
 
     def discover_pages(self, category: Category) -> Iterator[list[AlbumRef]]:
-        if self.CATEGORY_API:
-            yield from self._iter_api(category)
-        else:
+        if not self.CATEGORY_API:
             yield from self._iter_html(category)
+            return
+        try:
+            yield from self._iter_api(category)
+            return
+        except Exception as exc:
+            # A mirror may not implement the JSON endpoint (older 黄果
+            # mirrors answer 404).  The HTML panel stays as a fallback so a
+            # discovery task never ends up empty.  Duplicate albums are
+            # filtered downstream by ID.
+            LOG.warning('站点=%s 分类=%s 榜单接口失败，回退 HTML 面板: %s',
+                        self.NAME, category.name, exc)
+        yield from self._iter_html(category)
 
     def _iter_api(self, category: Category) -> Iterator[list[AlbumRef]]:
-        """Page through the category JSON API (hot ranking, all albums)."""
+        """Page through the category JSON API (ordering via CATEGORY_SORT)."""
         slug = category.path.strip('/')
         path = self.CATEGORY_API.format(slug=slug)
         seen: set[int] = set()
@@ -125,7 +141,8 @@ class HgPlatformSite(IAiShortVideoSite):
             # is_original=0 returns the regular list (originals included);
             # is_original=1 would return originals only.
             payload = json.loads(self.client.get_text(
-                f'{path}?sort=hot_window&is_original=0&size=27&page={page}'))
+                f'{path}?sort={self.CATEGORY_SORT}&is_original=0'
+                f'&size={self.CATEGORY_PAGE_SIZE}&page={page}'))
             if payload.get('status') != 1:
                 raise RuntimeError(
                     payload.get('msg') or f'{category.name} category api failed')
@@ -133,14 +150,29 @@ class HgPlatformSite(IAiShortVideoSite):
             items = data.get('items') or []
             pagination = data.get('pagination') or {}
             pages = int(pagination.get('pages') or 0)
-            LOG.info('分类=%s 第 %d/%s 页: 解析出 %d 部', category.name, page,
-                     pages or '?', len(items))
             fresh: list[AlbumRef] = []
+            with_metadata = 0
             for item in items:
                 album_id = int(item.get('id') or 0)
                 if album_id and album_id not in seen:
                     seen.add(album_id)
-                    fresh.append(AlbumRef(album_id, _origin_flag(item)))
+                    is_origin = _origin_flag(item)
+                    # The list item already contains every field the detail
+                    # page supplies; carrying it lets the pipeline skip the
+                    # per-album detail request.  When the API omits the origin
+                    # flag, keep ``album=None`` so the detail page badge still
+                    # decides origin (the documented fallback).  Items missing
+                    # required fields also fall back to the page.
+                    album = None
+                    if is_origin is not None:
+                        album = parse_list_item(item, category.name, self.NAME,
+                                                is_origin=is_origin)
+                    if album is not None:
+                        with_metadata += 1
+                    fresh.append(AlbumRef(album_id, is_origin, album))
+            LOG.info('分类=%s 第 %d/%s 页: 解析出 %d 部（%d 部可直接使用榜单数据，%d 部需抓详情页）',
+                     category.name, page, pages or '?', len(items),
+                     with_metadata, len(fresh) - with_metadata)
             if fresh:
                 yield fresh
             if not items or not fresh:
@@ -210,11 +242,12 @@ class HgPlatformSite(IAiShortVideoSite):
 
     def save_cover(self, album_id: int, destination: Path,
                    fallback_url: str = '') -> str:
-        # Two independent sources: the API cover is usually plain on this
-        # platform, the og:image fallback may be encrypted on some mirrors.
-        # A failure in one must not prevent trying the other.
+        # Two independent sources.  The ranking item / detail page usually
+        # provides a plain cover URL; try it first because it needs no extra
+        # POST.  The API cover is the fallback; ``decode_cover`` handles both
+        # plain and AES-encrypted payloads, so either source is safe.
         errors: list[str] = []
-        for source, url in (('api', ''), ('og:image', fallback_url)):
+        for source, url in (('cover', fallback_url), ('api', '')):
             try:
                 if source == 'api':
                     url = self.client.cover_url(album_id)
