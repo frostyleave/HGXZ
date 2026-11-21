@@ -343,6 +343,36 @@ class StateDB:
                 'downloaded_bytes': row['bytes'] or 0,
             }
 
+    def albums_with_failed(self, site_name: str | None = None,
+                           data_id: int | None = None) -> list[dict]:
+        """Albums that currently have at least one failed episode.
+
+        ``site_name``/``data_id`` narrow the result to one album; the WebUI
+        uses the unfiltered form to retry every failure from the dashboard.
+        ``failed_count`` is included so callers can report the episode total.
+        """
+        clauses = ["e.status='failed'"]
+        params: list = []
+        if site_name is not None:
+            clauses.append('a.site_name=?')
+            params.append(site_name)
+        if data_id is not None:
+            clauses.append('a.data_id=?')
+            params.append(data_id)
+        where = ' AND '.join(clauses)
+        query = f'''
+          SELECT a.*, (
+            SELECT COUNT(*) FROM j_episodes f
+            WHERE f.album_id=a.id AND f.status='failed'
+          ) AS failed_count
+          FROM j_albums a
+          WHERE EXISTS (SELECT 1 FROM j_episodes e
+                        WHERE e.album_id=a.id AND {where})
+          ORDER BY a.id
+        '''
+        with self._lock:
+            return [dict(row) for row in self.conn.execute(query, params)]
+
     def reset_failed(self, site_name: str | None = None,
                      data_id: int | None = None) -> int:
         """Drop failed episode rows; site/data_id narrow it to one album."""

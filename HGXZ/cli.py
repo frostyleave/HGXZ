@@ -395,6 +395,78 @@ class Archiver:
                       album.id, len(failed_episodes), failed_episodes)
         return done, failed_episodes
 
+    def retry_failed_albums(self, *, site_name: str | None = None,
+                            data_id: int | None = None,
+                            metadata_only: bool = False,
+                            max_episodes: int | None = None
+                            ) -> tuple[list[dict], int]:
+        """Force a re-download for every album that still has failed episodes.
+
+        The download phase runs with ``force=True`` so both the subscription
+        check and the failure cooldown are bypassed; otherwise the just-failed
+        episodes would be skipped until the next scheduled sync.  Each owning
+        site is refreshed once, not once per album.
+        """
+        rows = self.state.albums_with_failed(site_name, data_id)
+        if not rows:
+            LOG.info('没有失败剧集需要重试')
+            return [], 0
+        LOG.info('开始重试失败剧集: %d 部专辑', len(rows))
+        sites_by_name = {site.name: site for site in self.sites}
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(row['site_name'], []).append(row)
+
+        results: list[dict] = []
+        failures = 0
+        for owner, albums in grouped.items():
+            site = sites_by_name.get(owner)
+            if site is None:
+                LOG.warning('重试失败剧集: 站点 %s 未注册，跳过 %d 部专辑',
+                            owner, len(albums))
+                failures += len(albums)
+                continue
+            try:
+                site.refresh()
+            except Exception as exc:
+                LOG.exception('站点 %s 线路解析失败，跳过本站点重试: %s', site.name, exc)
+                failures += len(albums)
+                continue
+            for row in albums:
+                album_id = int(row['data_id'])
+                category = next((c for c in site.categories
+                                 if c.name == row['category']), site.categories[0])
+                LOG.info('重试失败剧集: 站点=%s album=%s [%s] 失败 %s 集',
+                         site.name, album_id, row['title'], row['failed_count'])
+                try:
+                    result, album, album_pk = self.sync_album_metadata(
+                        site, album_id, category,
+                        metadata_only=metadata_only,
+                        max_episodes=max_episodes)
+                except Exception as exc:
+                    failures += 1
+                    LOG.exception('重试 album=%s (site=%s) 元数据失败: %s',
+                                  album_id, site.name, exc)
+                    continue
+                results.append(result)
+                if album is None or album_pk is None or metadata_only:
+                    continue
+                try:
+                    done, failed_episodes = self.download_album(
+                        site, album, album_pk, Path(result['directory']),
+                        max_episodes=max_episodes, force=True)
+                except Exception as exc:
+                    failures += 1
+                    LOG.exception('重试 album=%s (site=%s) 下载失败: %s',
+                                  album_id, site.name, exc)
+                    continue
+                result['episodes_done'] = done
+                if failed_episodes:
+                    result['failed_episodes'] = failed_episodes
+                    failures += 1
+        LOG.info('重试失败剧集完成: 专辑=%d 失败=%d', len(results), failures)
+        return results, failures
+
     def scan(self, *, metadata_only=False, only_id=None, only_site=None,
              max_albums=None, max_episodes=None):
         force = only_id is not None

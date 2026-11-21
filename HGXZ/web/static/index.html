@@ -78,6 +78,9 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   overflow-wrap:anywhere}
 .stat .label{font-size:.78em;color:var(--text2);margin-top:2px;display:flex;align-items:center;gap:6px}
 .stat .sub{font-size:.72em;color:var(--text3);margin-top:4px}
+.stat.clickable{cursor:pointer;transition:border-color .15s,transform .15s}
+.stat.clickable:hover{border-color:var(--red);transform:translateY(-1px)}
+.stat.clickable:focus-visible{outline:2px solid var(--red);outline-offset:2px}
 
 /* ---------- Sync bar ---------- */
 .sync-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
@@ -464,8 +467,12 @@ async function loadDashboard(){
         <div class="sub">已完结 ${d.ended_albums || 0} 部</div></div>
       <div class="stat purple"><div class="value">${d.subscribed_albums || 0}</div><div class="label">已订阅</div>
         <div class="sub">自动任务只下载这些</div></div>
-      <div class="stat red"><div class="value">${d.failed_episodes || 0}</div><div class="label">失败集数</div>
-        <div class="sub">${d.failed_episodes ? '可点击重试' : '状态良好'}</div></div>
+      <div class="stat red${d.failed_episodes ? ' clickable' : ''}"${
+        d.failed_episodes
+          ? ' role="button" tabindex="0" onclick="retryFailedDownload(this)"' +
+            ' onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();retryFailedDownload(this)}"'
+          : ''}><div class="value">${d.failed_episodes || 0}</div><div class="label">失败集数</div>
+        <div class="sub">${d.failed_episodes ? '点击立即重新下载' : '状态良好'}</div></div>
     `;
     updateSync(d.sync);
     const sel = document.getElementById('filter-category');
@@ -514,23 +521,12 @@ async function loadRecent(){
     const rows = await api('/api/albums');
     const done = rows.filter(a => a.episode_count > 0 && (a.done_count || 0) >= a.episode_count)
                      .sort((a, b) => String(b.last_checked_at || '').localeCompare(String(a.last_checked_at || '')))
-                     .slice(0, 6);
+                     .slice(0, 8);
     if (!done.length) { box.innerHTML = '<div class="empty"><span class="big">📺</span>还没有完整下载的专辑</div>'; return; }
-    box.innerHTML = done.map(a => `
-      <div class="album-item" style="margin-bottom:8px"
-           data-site="${esc(a.site_name)}" data-id="${a.data_id}" onclick="jumpToAlbum(this)">
-        <img class="cover" loading="lazy" src="${albumPath(a)}/poster" alt=""
-             onerror="this.outerHTML='&lt;div class=&quot;cover ph&quot;&gt;🍊&lt;/div&gt;'">
-        <div class="album-main">
-          <div class="album-title">${esc(a.title)}</div>
-          <div class="album-meta">
-            <span class="tag tag-mute">${esc(a.category)}</span>
-            <span>${a.done_count}/${a.episode_count} 集</span>
-            <span class="tag tag-done">已完成</span>
-          </div>
-        </div>
-        <div class="album-right"><div class="sync-meta">${esc(relTime(a.last_checked_at))}</div></div>
-      </div>`).join('');
+    // Same poster wall as the albums page; cards must jump to the albums tab
+    // before opening the detail view.
+    box.innerHTML = '<div class="poster-grid">'
+      + done.map(a => posterCard(a, 'jumpToAlbum(this)')).join('') + '</div>';
   } catch(e) { box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
 }
 
@@ -560,7 +556,10 @@ document.getElementById('filter-category').addEventListener('change', () => load
 document.getElementById('filter-status').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-origin').addEventListener('change', () => loadAlbums(1));
 
-function posterCard(a){
+function posterCard(a, onClickExpr){
+  // The dashboard reuses this card but must first switch to the albums tab,
+  // so callers can override the click handler.
+  const click = onClickExpr || 'showDetail(this)';
   const total = a.episode_count || 0;
   const done = a.done_count || 0;
   const failed = a.failed_count || 0;
@@ -579,7 +578,7 @@ function posterCard(a){
   else if (done > 0) { label = '部分下载'; }
   return `
     <div class="poster-card" data-site="${esc(a.site_name)}" data-id="${a.data_id}"
-         onclick="showDetail(this)" title="${esc(a.title)}">
+         onclick="${click}" title="${esc(a.title)}">
       <div class="poster-img">
         <img loading="lazy" src="${albumPath(a)}/poster" alt=""
              onerror="this.outerHTML='&lt;div class=&quot;poster-ph&quot;&gt;🍊&lt;/div&gt;'">
@@ -653,7 +652,7 @@ async function loadAlbums(page){
       list.innerHTML = '<div class="empty"><span class="big">🔍</span>没有符合条件的专辑</div>';
       return;
     }
-    list.innerHTML = albumCache.map(posterCard).join('');
+    list.innerHTML = albumCache.map(a => posterCard(a)).join('');
   } catch(e) {
     document.getElementById('album-pager').innerHTML = '';
     list.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
@@ -668,6 +667,7 @@ async function toggleSubscribe(el, refreshDetail){
                         {method: 'POST'});
     toast(r.subscribe ? '已订阅，自动任务会下载该专辑' : '已取消订阅，自动任务将跳过该专辑');
     if (refreshDetail) showDetail({dataset: {site, id}});
+    else if (document.getElementById('page-dashboard').classList.contains('active')) loadDashboard();
     else loadAlbums();
   } catch(e) { toast('操作失败：' + e.message, true); }
 }
@@ -784,10 +784,10 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
   } catch(e) { toast('启动失败：' + e.message, true); }
 });
 document.getElementById('btn-retry-all').addEventListener('click', async () => {
-  if (!confirm('重置所有失败记录？下次同步将重新尝试下载这些剧集。')) return;
+  if (!confirm('立即重新下载所有失败剧集？无需等待下次同步。')) return;
   try {
-    const r = await api('/api/retry-failed', {method: 'POST'});
-    toast('已重置 ' + r.reset + ' 条失败记录');
+    const r = await api('/api/retry-failed?download=true', {method: 'POST'});
+    showRetryResult(r);
     loadAlbums();
   } catch(e) { toast('操作失败：' + e.message, true); }
 });
@@ -808,6 +808,27 @@ async function retryAlbum(el){
     toast('已重置 ' + r.reset + ' 条失败记录');
     showDetail(el);
   } catch(e) { toast('操作失败：' + e.message, true); }
+}
+function showRetryResult(r){
+  if (r.status === 'started') {
+    toast(`已开始重试 ${r.albums} 部专辑（${r.failed_episodes} 集失败剧集）`);
+    updateSync({running: true, last_sync: null, last_error: null});
+  } else {
+    toast('没有需要重试的失败剧集');
+  }
+}
+async function retryFailedDownload(el){
+  if (el && el.dataset.busy === '1') return;
+  if (!confirm('立即重新下载所有失败专辑的失败剧集？\n同步进行中时无法开始重试。')) return;
+  if (el) el.dataset.busy = '1';
+  try {
+    const r = await api('/api/retry-failed?download=true', {method: 'POST'});
+    showRetryResult(r);
+  } catch(e) {
+    toast('重试失败：' + e.message, true);
+  } finally {
+    if (el) delete el.dataset.busy;
+  }
 }
 
 /* ---------------- logs ---------------- */

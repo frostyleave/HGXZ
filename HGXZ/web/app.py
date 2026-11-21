@@ -179,11 +179,35 @@ def create_app() -> FastAPI:
 
     @app.post('/api/retry-failed')
     async def retry_failed(site: str | None = None,
-                           album_id: int | None = None):
+                           album_id: int | None = None,
+                           download: bool = False):
+        """Clear failed rows, or (``download=true``) force a re-download.
+
+        The reset-only form is kept for the album detail button, which only
+        clears the failure mark.  The dashboard's failed-episode card asks for
+        an immediate retry, so it starts a background job that bypasses both
+        the subscription check and the failure cooldown.  It also downloads
+        even in metadata-only mode: that is the explicit intent of the action.
+        """
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        count = _state_db.reset_failed(site, album_id)
-        return {'reset': count}
+        if not download:
+            count = _state_db.reset_failed(site, album_id)
+            return {'reset': count}
+        if not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        targets = _state_db.albums_with_failed(site, album_id)
+        if not targets:
+            return {'status': 'noop', 'albums': 0, 'failed_episodes': 0}
+        archiver = _archiver_ref[0]
+        if not _start_background(
+                'retry-failed',
+                lambda: archiver.retry_failed_albums(
+                    site_name=site, data_id=album_id)):
+            return JSONResponse({'error': '同步正在进行中'}, 409)
+        return {'status': 'started', 'albums': len(targets),
+                'failed_episodes': sum(int(t['failed_count'] or 0)
+                                       for t in targets)}
 
     @app.post('/api/scan-existing')
     async def scan_existing_api():
