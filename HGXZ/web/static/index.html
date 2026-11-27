@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HGXZ - 黄果下载</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E🍊%3C/text%3E%3C/svg%3E">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 :root{
@@ -133,6 +134,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   overflow:hidden;cursor:pointer;display:flex;flex-direction:column;
   transition:transform .15s,border-color .15s,box-shadow .15s}
 .poster-card:hover{transform:translateY(-3px);border-color:var(--accent-dim);box-shadow:var(--shadow)}
+.poster-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .poster-img{position:relative;aspect-ratio:3/4;background:var(--card2);overflow:hidden}
 .poster-img img{width:100%;height:100%;object-fit:cover;display:block}
 .poster-ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
@@ -193,9 +195,29 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;font-size:.8em;margin-top:12px}
 .kv dt{color:var(--text3);white-space:nowrap}
 .kv dd{color:var(--text2);overflow-wrap:anywhere}
-.back-btn{display:inline-flex;align-items:center;gap:6px;color:var(--text2);cursor:pointer;
-  font-size:.85em;margin-bottom:12px;background:none;border:none;padding:0}
-.back-btn:hover{color:var(--accent)}
+/* ---------- Detail modal ---------- */
+body.modal-open{overflow:hidden}
+.modal{position:fixed;inset:0;z-index:200;display:none}
+.modal.open{display:flex;align-items:center;justify-content:center;padding:24px}
+.modal-backdrop{position:absolute;inset:0;background:rgba(5,6,10,.72);
+  backdrop-filter:blur(3px);animation:fade .15s ease}
+.modal-panel{position:relative;width:min(780px,100%);max-height:calc(100vh - 48px);
+  max-height:calc(100dvh - 48px);
+  display:flex;flex-direction:column;overflow:hidden;background:var(--bg2);
+  border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:0 24px 60px -12px rgba(0,0,0,.75);animation:pop .18s ease}
+/* The panel stays fixed while only the content scrolls, so the close button
+   does not disappear on long episode lists. */
+.modal-panel #album-detail{flex:1 1 auto;min-height:0;overflow-y:auto;
+  overscroll-behavior:contain;padding:24px}
+.modal-panel .detail-head{padding-right:30px}
+.modal-close{position:absolute;right:12px;top:12px;width:32px;height:32px;border-radius:50%;
+  border:1px solid var(--border);background:var(--card);color:var(--text2);font-size:1.2em;
+  line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:1;
+  transition:background .15s,color .15s}
+.modal-close:hover{background:var(--card2);color:var(--text)}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
 
 .ep-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-top:6px}
 .ep{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;
@@ -258,6 +280,9 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   .poster-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .detail-head{grid-template-columns:80px minmax(0,1fr);gap:14px}
   .detail-cover{width:80px}
+  .modal.open{padding:10px}
+  .modal-panel{max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px)}
+  .modal-panel #album-detail{padding:16px}
   .ep-grid{grid-template-columns:1fr}
   .filters .search-wrap{flex:1 1 100%}
   .filters .select{flex:1 1 calc(50% - 4px)}
@@ -335,7 +360,6 @@ header .container{display:flex;align-items:center;justify-content:space-between;
     </div>
     <div id="album-list" class="poster-grid"></div>
     <div id="album-pager" class="pager"></div>
-    <div id="album-detail"></div>
   </div>
 
   <!-- ================= Logs ================= -->
@@ -375,10 +399,23 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 
 <div class="toast" id="toast"></div>
 
+<!-- Detail popup: opened by any album card -->
+<div class="modal" id="album-modal" aria-hidden="true">
+  <div class="modal-backdrop" onclick="closeDetail(true)"></div>
+  <div class="modal-panel" role="dialog" aria-modal="true" aria-label="专辑详情">
+    <button class="modal-close" type="button" onclick="closeDetail(true)" aria-label="关闭详情">×</button>
+    <div id="album-detail"></div>
+  </div>
+</div>
+
 <script>
 'use strict';
 const API = '';
 let ws = null, currentAlbum = null, debounceTimer = null;
+// Detail popup state: detailSeq discards responses from an album that is no
+// longer open; lastDetailFocus restores keyboard focus on close; detailDirty
+// marks state changed inside the popup that needs a list refresh afterwards.
+let detailSeq = 0, lastDetailFocus = null, detailDirty = false;
 
 // Album identity is (site_name, data_id): sites use independent ID spaces, so
 // a bare numeric ID is ambiguous in the API routes.
@@ -389,7 +426,13 @@ let allLogs = [], albumCache = [], albumPage = 1;
 const ALBUM_PAGE_SIZE = 40;
 
 /* ---------------- helpers ---------------- */
-function esc(v){ const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML; }
+/* Escape for both text and double/single-quoted attribute contexts: innerHTML
+   handles &, < and >, the extra passes cover quotes used in title/data-*. */
+function esc(v){
+  const d = document.createElement('div');
+  d.textContent = v == null ? '' : String(v);
+  return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 function toast(msg, isErr){
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -437,6 +480,7 @@ function pctOf(part, whole){
 /* ---------------- tabs ---------------- */
 document.querySelectorAll('.tab').forEach(tab => {
   tab.addEventListener('click', () => {
+    if (currentAlbum !== null) closeDetail(false, false);
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
     tab.classList.add('active');
@@ -531,8 +575,9 @@ async function loadRecent(){
 }
 
 function jumpToAlbum(el){
-  document.querySelector('.tab[data-page="albums"]').click();
-  setTimeout(() => showDetail(el), 60);
+  // The popup is independent of the active tab, so open it directly and leave
+  // the dashboard beneath it untouched.
+  showDetail(el);
 }
 
 function updateSync(sync){
@@ -557,14 +602,12 @@ document.getElementById('filter-status').addEventListener('change', () => loadAl
 document.getElementById('filter-origin').addEventListener('change', () => loadAlbums(1));
 
 function posterCard(a, onClickExpr){
-  // The dashboard reuses this card but must first switch to the albums tab,
-  // so callers can override the click handler.
+  // The dashboard reuses this card, so callers can override the click handler.
   const click = onClickExpr || 'showDetail(this)';
   const total = a.episode_count || 0;
   const done = a.done_count || 0;
   const failed = a.failed_count || 0;
   const shown = total || (done + failed);
-  const pct = pctOf(done, shown);
   const doneW = shown ? Math.min(100, done / shown * 100) : 0;
   const badW = shown ? Math.min(100 - doneW, failed / shown * 100) : 0;
   const complete = total > 0 && done >= total;
@@ -577,14 +620,15 @@ function posterCard(a, onClickExpr){
   else if (subbed) { cls = 'ongoing'; label = '待下载'; }
   else if (done > 0) { label = '部分下载'; }
   return `
-    <div class="poster-card" data-site="${esc(a.site_name)}" data-id="${a.data_id}"
-         onclick="${click}" title="${esc(a.title)}">
+    <div class="poster-card" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}"
+         tabindex="0" onclick="${click}" title="${esc(a.title)}"
+         onkeydown="if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();${click}}">
       <div class="poster-img">
         <img loading="lazy" src="${albumPath(a)}/poster" alt=""
              onerror="this.outerHTML='&lt;div class=&quot;poster-ph&quot;&gt;🍊&lt;/div&gt;'">
         ${a.origin_site ? '<span class="poster-badge origin">原创</span>' : ''}
         <button class="sub-btn ${subbed ? 'on' : ''}"
-                data-site="${esc(a.site_name)}" data-id="${a.data_id}" data-sub="${subbed ? 1 : 0}"
+                data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${subbed ? 1 : 0}"
                 title="${subbed ? '取消订阅' : '订阅（自动任务只下载已订阅专辑）'}"
                 onclick="event.stopPropagation();toggleSubscribe(this)">${subbed ? '★' : '☆'}</button>
         <span class="poster-status ${cls}">${label}</span>
@@ -598,7 +642,6 @@ function posterCard(a, onClickExpr){
         <div class="poster-meta">
           <span>${esc(a.category)}</span>
           <span>${done}/${total || shown} 集</span>
-          <span>${pct}%</span>
         </div>
       </div>
     </div>`;
@@ -666,24 +709,42 @@ async function toggleSubscribe(el, refreshDetail){
     const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/subscribe?subscribe=${next ? 'true' : 'false'}`,
                         {method: 'POST'});
     toast(r.subscribe ? '已订阅，自动任务会下载该专辑' : '已取消订阅，自动任务将跳过该专辑');
-    if (refreshDetail) showDetail({dataset: {site, id}});
-    else if (document.getElementById('page-dashboard').classList.contains('active')) loadDashboard();
-    else loadAlbums();
+    // Re-open the popup only if it is still showing this album: the user may
+    // have closed it (or switched tabs) while the POST was in flight.
+    const stillOpen = refreshDetail && currentAlbum &&
+      currentAlbum.site === site && String(currentAlbum.id) === String(id);
+    if (stillOpen) {
+      detailDirty = true;
+      showDetail({dataset: {site, id}});
+    } else if (document.getElementById('page-dashboard').classList.contains('active')) {
+      loadDashboard();
+    } else if (document.getElementById('page-albums').classList.contains('active')) {
+      loadAlbums();
+    }
   } catch(e) { toast('操作失败：' + e.message, true); }
 }
 
 async function showDetail(el){
   const site = el.dataset.site, albumId = el.dataset.id;
+  const req = ++detailSeq;
   currentAlbum = {site, id: albumId};
-  document.getElementById('albums-toolbar').style.display = 'none';
-  document.getElementById('album-list').style.display = 'none';
-  document.getElementById('album-pager').style.display = 'none';
+  const modal = document.getElementById('album-modal');
   const box = document.getElementById('album-detail');
-  box.style.display = 'block';
+  const wasOpen = modal.classList.contains('open');
+  if (!wasOpen) {
+    lastDetailFocus = document.activeElement;
+    detailDirty = false;
+  }
+  modal.classList.add('open');
+  modal.setAttribute('aria-hidden', 'false');
+  document.body.classList.add('modal-open');
   box.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
+  // Only move focus when opening; refreshing the same popup must not steal it.
+  if (!wasOpen) modal.querySelector('.modal-close').focus({preventScroll: true});
 
   try {
     const a = await api('/api/albums/' + encodeURIComponent(site) + '/' + albumId);
+    if (req !== detailSeq) return;  // a newer album was opened meanwhile
     const episodes = a.episodes || [];
     const total = Math.max(a.episode_count || 0, episodes.length);
     const done = a.done_count || 0;
@@ -713,7 +774,6 @@ async function showDetail(el){
     box.innerHTML = `
       <div class="card">
         <div class="card-body">
-          <button class="back-btn" onclick="backToList()">← 返回列表</button>
           <div class="detail-head">
             ${a.poster_available
               ? `<img class="detail-cover" src="${albumPath(a)}/poster" alt=""
@@ -740,9 +800,9 @@ async function showDetail(el){
                 <dt>存储路径</dt><dd>${esc(a.directory || '-')}</dd>
               </dl>
               <div class="detail-actions">
-                <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${a.data_id}" onclick="syncAlbum(this)">🔄 同步此专辑</button>
-                <button class="btn btn-ghost btn-sm" data-site="${esc(a.site_name)}" data-id="${a.data_id}" data-sub="${a.subscribe ? 1 : 0}" onclick="toggleSubscribe(this, true)">${a.subscribe ? '★ 已订阅' : '☆ 订阅'}</button>
-                <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${a.data_id}" onclick="retryAlbum(this)">🔁 重置失败</button>
+                <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="syncAlbum(this)">🔄 同步此专辑</button>
+                <button class="btn btn-ghost btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${a.subscribe ? 1 : 0}" onclick="toggleSubscribe(this, true)">${a.subscribe ? '★ 已订阅' : '☆ 订阅'}</button>
+                <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="retryAlbum(this)">🔁 重置失败</button>
               </div>
             </div>
           </div>
@@ -752,19 +812,55 @@ async function showDetail(el){
       <div class="card"><div class="card-body"><div class="ep-grid">${epHtml}</div></div></div>
     `;
   } catch(e) {
+    if (req !== detailSeq) return;
     box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
   }
 }
 
-function backToList(){
+function closeDetail(refresh, restoreFocus){
+  ++detailSeq;  // discard any response still in flight
   currentAlbum = null;
-  document.getElementById('album-detail').style.display = 'none';
+  const changed = detailDirty;
+  detailDirty = false;
+  const modal = document.getElementById('album-modal');
+  modal.classList.remove('open');
+  modal.setAttribute('aria-hidden', 'true');
+  document.body.classList.remove('modal-open');
   document.getElementById('album-detail').innerHTML = '';
-  document.getElementById('album-list').style.display = '';
-  document.getElementById('album-pager').style.display = '';
-  document.getElementById('albums-toolbar').style.display = '';
-  loadAlbums();
+  if (restoreFocus !== false && lastDetailFocus && lastDetailFocus.isConnected) {
+    lastDetailFocus.focus({preventScroll: true});
+  }
+  lastDetailFocus = null;
+  // Refresh the page beneath only when something changed inside the popup, so
+  // a plain view/close keeps focus on the card that opened it.
+  if (refresh && changed) {
+    if (document.getElementById('page-dashboard').classList.contains('active')) loadDashboard();
+    else if (document.getElementById('page-albums').classList.contains('active')) loadAlbums();
+  }
 }
+
+document.addEventListener('keydown', e => {
+  if (currentAlbum === null) return;
+  if (e.key === 'Escape') { closeDetail(true); return; }
+  if (e.key !== 'Tab') return;
+  // Keep Tab inside the dialog while it is open.
+  const panel = document.querySelector('.modal-panel');
+  const items = Array.from(panel.querySelectorAll(
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+  )).filter(el => !el.disabled && el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (!panel.contains(document.activeElement)) {
+    e.preventDefault();
+    first.focus();
+  } else if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+});
 
 /* ---------------- actions ---------------- */
 document.getElementById('btn-sync').addEventListener('click', async () => {
@@ -806,7 +902,17 @@ async function retryAlbum(el){
     const r = await api('/api/retry-failed?site=' + encodeURIComponent(site) + '&album_id=' + id,
                         {method: 'POST'});
     toast('已重置 ' + r.reset + ' 条失败记录');
-    showDetail(el);
+    // Do not resurrect a popup the user closed while the request was in flight.
+    const stillOpen = currentAlbum && currentAlbum.site === site &&
+      String(currentAlbum.id) === String(id);
+    if (stillOpen) {
+      detailDirty = true;
+      showDetail(el);
+    } else if (document.getElementById('page-dashboard').classList.contains('active')) {
+      loadDashboard();
+    } else if (document.getElementById('page-albums').classList.contains('active')) {
+      loadAlbums();
+    }
   } catch(e) { toast('操作失败：' + e.message, true); }
 }
 function showRetryResult(r){

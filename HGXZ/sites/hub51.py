@@ -16,7 +16,7 @@ class Hub51AI(HgPlatformSite):
     STUDIO = '51短剧'
     REQUEST_INTERVAL = 2.0
     TIMEOUT = 30
-    LINE_PAGES = ('https://51hub.com/go-home/',)
+    LINE_PAGES = ('https://gtahrkfq.cc/', 'https://51hub.com/go-home/',)
     CATEGORIES = (
         Category('AI短剧', '/ai-duanju/', 'AI短剧'),
         Category('AI漫剧', '/ai-manju/', 'AI漫剧'),
