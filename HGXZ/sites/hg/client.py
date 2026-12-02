@@ -7,7 +7,7 @@ import re
 import time
 from html import unescape
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from ...util import display_url
@@ -30,6 +30,11 @@ LINE_TAG_RE = re.compile(r'<(a|option|button)\b([^>]*)>(.*?)</\1\s*>',
 # in sibling elements instead of inside the anchor.
 LINE_ARTICLE_RE = re.compile(r'<article\b([^>]*)>(.*?)</article\s*>',
                              re.IGNORECASE | re.DOTALL)
+# Newer line pages are JavaScript apps: the HTML only carries a
+# <meta name="redirect-config-url"> pointer, and the line list is loaded as
+# JSON after the page renders.  Fetch that document when the markup itself
+# contains no line links.
+REDIRECT_CONFIG_META_RE = re.compile(r'<meta\b[^>]*>', re.IGNORECASE)
 
 
 def _attr(attrs: str, name: str) -> str:
@@ -124,6 +129,62 @@ def parse_line_urls(source: str) -> list[str]:
     return [found[number] for number in sorted(found)]
 
 
+def parse_redirect_config_url(source: str, page_url: str) -> str:
+    """Return the absolute redirect-config JSON URL declared by a line page."""
+    for match in REDIRECT_CONFIG_META_RE.finditer(source):
+        tag = match.group(0)
+        if (_attr(tag, 'name') or '').strip().lower() != 'redirect-config-url':
+            continue
+        content = _attr(tag, 'content').strip()
+        if content:
+            return urljoin(page_url, content)
+    return ''
+
+
+def parse_redirect_config(payload: str) -> list[str]:
+    """Extract ordered line URLs from a redirect-config JSON document.
+
+    The dynamic line page renders ``data.domain`` as 线路 01/02/03 and only
+    switches to ``data.backup_domain`` when a primary line is unreachable, so
+    primary lines come first and backups are appended as extra failover
+    candidates.
+    """
+    try:
+        document = json.loads(payload)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(document, dict) or document.get('status') != 1:
+        return []
+    body = document.get('data')
+    if not isinstance(body, dict):
+        return []
+
+    def collect(rows: object) -> tuple[list[str], list[str]]:
+        numbered: dict[int, str] = {}
+        unnamed: list[str] = []
+        if not isinstance(rows, list):
+            return [], []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            url = _clean_line_url(str(row.get('value') or ''))
+            if not url:
+                continue
+            number = LINE_TEXT_RE.search(unescape(str(row.get('name') or '')))
+            if number:
+                numbered.setdefault(int(number.group(1)), url)
+            elif url not in unnamed:
+                unnamed.append(url)
+        return [numbered[n] for n in sorted(numbered)], unnamed
+
+    primary = body.get('domain') or body.get('display_domain')
+    primary_numbered, primary_unnamed = collect(primary)
+    backup_numbered, backup_unnamed = collect(body.get('backup_domain'))
+    return list(dict.fromkeys(
+        [*primary_numbered, *primary_unnamed,
+         *backup_numbered, *backup_unnamed]))
+
+
 class HgClient:
     """HTTP client shared by every ``hg-*`` platform site.
 
@@ -174,6 +235,21 @@ class HgClient:
             self.last_request = time.monotonic()
         return body.decode(charset, errors='replace')
 
+    def _redirect_config_lines(self, source: str, page_url: str) -> list[str]:
+        """Resolve lines from a JS-rendered line page's config endpoint."""
+        endpoint = parse_redirect_config_url(source, page_url)
+        if not endpoint:
+            return []
+        try:
+            payload = self._fetch_direct(endpoint)
+        except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as exc:
+            LOG.warning('线路配置请求失败 %s: %s', endpoint, exc)
+            return []
+        lines = parse_redirect_config(payload)
+        if not lines:
+            LOG.warning('线路配置未解析到线路: %s', endpoint)
+        return lines
+
     def refresh_lines(self) -> list[str]:
         """Resolve 线路 01/02/03 before a task and make the first one primary.
 
@@ -189,6 +265,12 @@ class HgClient:
                 LOG.warning('线路页请求失败 %s: %s', page, exc)
                 continue
             parsed = parse_line_urls(source)
+            if not parsed:
+                # The page may render its line list from a config endpoint
+                # after loading, leaving the raw HTML without any line links.
+                parsed = self._redirect_config_lines(source, page)
+                if parsed:
+                    LOG.info('线路页为动态加载，已从线路配置解析: %s', page)
             if parsed:
                 LOG.info('线路解析成功 %s: %s', page, ', '.join(parsed))
                 lines = parsed
