@@ -6,6 +6,7 @@ import logging
 import logging.handlers
 import os
 import re
+import shutil
 import threading
 import time
 from collections.abc import Iterator
@@ -36,7 +37,12 @@ class Archiver:
         # categories, timing) are static on each implementation.
         self.sites: list[IAiShortVideoSite] = create_sites()
         self.root = Path(config['download']['root'])
-        self.state = StateDB(Path(config['state']['database']))
+        db_path = Path(config['state']['database'])
+        self.state = StateDB(db_path)
+        # Display info (JSON + poster) for albums that have no media folder
+        # yet lives next to the state DB instead of inside the media root, so
+        # Emby never sees empty shells.
+        self.albums_dir = db_path.parent / 'albums'
         self.retries = int(config['download'].get('retries', 3))
         self.minimum_duration = float(config['download'].get('minimum_duration', 3))
         self.recheck_days = float(config['download'].get('recheck_days', 7))
@@ -44,6 +50,7 @@ class Archiver:
         self.episode_timeout = float(config['download'].get('episode_timeout', 1800))
         LOG.info('媒体目录: %s', self.root)
         LOG.info('状态库: %s', config['state']['database'])
+        LOG.info('展示信息目录: %s', self.albums_dir)
         for site in self.sites:
             LOG.info('站点: %s (%s) 分类: %s', site.name,
                      ', '.join(site.base_urls),
@@ -195,13 +202,17 @@ class Archiver:
                             is_origin: bool | None = None,
                             album_hint: Album | None = None,
                             ) -> tuple[dict, Album | None, int | None]:
-        """Phase 1: album row, NFO and cover for one site.
+        """Phase 1: state DB row for one site.
 
         ``album_hint`` is metadata already carried by the ranking source; when
         present the detail-page request is skipped.  Episode videos are never
-        touched here.  When ``metadata_only`` is set, episode NFOs are written
-        too; otherwise they are produced by :meth:`download_album` next to the
-        video they describe.
+        touched here.  In normal syncs no media files are produced at all:
+        NFOs and the poster are written by :meth:`download_album` only once a
+        video actually lands, and albums that end up with no downloaded
+        content get their display info (JSON + poster) saved under
+        ``<data>/albums/`` instead.  ``metadata_only`` is the explicit refresh
+        mode -- writing NFOs and covers *is* its purpose, so it produces them
+        here in the media folder for every synced album.
         """
         if album_hint is not None:
             album = album_hint
@@ -241,17 +252,23 @@ class Archiver:
         row = self.state.album_row(album.site_name, album.id)
         if row is not None:
             album.subscribe = bool(row['subscribe'])
-        season_dir = album_dir / 'Season 01'
-        season_dir.mkdir(parents=True, exist_ok=True)
-        write_tvshow_nfo(album_dir / 'tvshow.nfo', album, studio=site.studio)
-        poster = album_dir / 'poster.jpg'
-        if not valid_cover(poster):
-            LOG.info('album=%s 封面缺失，开始获取', album.id)
-            self._sync_cover(site, album, poster)
-        else:
-            LOG.debug('album=%s 封面已存在，跳过', album.id)
         limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
         if metadata_only:
+            # Explicit metadata-refresh mode: producing NFOs and covers *is*
+            # the point of this run, so it writes them for every synced album.
+            # Normal syncs leave all media files to :meth:`download_album`,
+            # which only writes them once an actual video lands.
+            # ``Season 01`` is created on demand by the NFO writer.
+            write_tvshow_nfo(album_dir / 'tvshow.nfo', album, studio=site.studio)
+            # The media folder itself now carries the display data.
+            self.remove_display_info(album.site_name, album.id)
+            poster = album_dir / 'poster.jpg'
+            if not valid_cover(poster):
+                LOG.info('album=%s 封面缺失，开始获取', album.id)
+                self._sync_cover(site, album, poster)
+            else:
+                LOG.debug('album=%s 封面已存在，跳过', album.id)
+            season_dir = album_dir / 'Season 01'
             for number in range(1, limit + 1):
                 video = season_dir / build_episode_filename(album.title, number)
                 ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
@@ -262,6 +279,248 @@ class Archiver:
                   'directory': str(album_dir),
                   'episodes_done': 0, 'metadata_only': metadata_only}
         return result, album, album_pk
+
+    def _display_dir(self, site_name: str, data_id: int) -> Path:
+        return self.albums_dir / f'{site_name}-{data_id}'
+
+    @staticmethod
+    def _dir_has_videos(path: Path) -> bool:
+        """True when the folder (recursively) holds a playable video.
+
+        Unreadable folders count as "has videos": migration must never move
+        something it cannot verify to be content-free.
+        """
+        try:
+            return any(f.is_file() and f.suffix.lower() in ('.mp4', '.mkv', '.ts')
+                       for f in path.rglob('*'))
+        except OSError:
+            return True
+
+    def _is_generated_shell(self, path: Path) -> bool:
+        """Folder holding only program-generated files (NFOs/poster), no video.
+
+        Identifies pre-sidecar legacy shells and freshly mkdir'ed no-content
+        folders; any user-placed extra file or video rules it out.
+        """
+        if not path.is_dir():
+            return False
+        try:
+            for f in path.rglob('*'):
+                if not f.is_file():
+                    continue
+                if f.suffix.lower() in ('.mp4', '.mkv', '.ts'):
+                    return False
+                if f.name == 'poster.jpg' or f.suffix.lower() == '.nfo':
+                    continue
+                return False
+        except OSError:
+            return False
+        return True
+
+    def migrate_legacy_display_dirs(self) -> None:
+        """One-off compatibility migration for pre-sidecar layouts.
+
+        Earlier builds created a media folder (tvshow.nfo, poster.jpg, empty
+        ``Season 01``) for every discovered album, unsubscribed ones included.
+        When ``<data>/albums/`` is missing or still empty, move each
+        unsubscribed album's folder from the media root into the sidecar so
+        Emby loses the empty shells while the WebUI keeps their covers.
+        Folders that actually contain videos stay in the media library even
+        when the album row says ``subscribe=0`` (downloaded via --only-id or
+        the WebUI).  Runs at most once in practice: after the first migration
+        the sidecar is non-empty and later syncs skip it entirely.
+        """
+        if self.albums_dir.is_dir():
+            try:
+                if any(self.albums_dir.iterdir()):
+                    return
+            except OSError:
+                return
+        moved = 0
+        for row in self.state.albums_with_directory():
+            if int(row['subscribe'] or 0):
+                continue
+            src = Path(row['directory'])
+            try:
+                if not src.is_dir() or not src.is_relative_to(self.root):
+                    continue
+            except OSError:
+                continue
+            if self._dir_has_videos(src):
+                LOG.info('专辑 %s [%s] 未订阅但目录内含视频，保留在媒体库: %s',
+                         row['data_id'], row['title'], src)
+                continue
+            target = self._display_dir(row['site_name'], int(row['data_id']))
+            try:
+                if target.exists():
+                    # Sidecar already holds newer data for this album; the
+                    # media shell is verified content-free, drop it.
+                    shutil.rmtree(src)
+                    moved += 1
+                    LOG.info('历史迁移: 专辑 %s [%s] 媒体空目录已删除（展示信息已存在）',
+                             row['data_id'], row['title'])
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                library = src.parent.name
+                shutil.move(str(src), str(target))
+                # ``src`` no longer exists after the move; read from target.
+                self._write_display_json(
+                    target, self._legacy_display_payload(row, target, library))
+                moved += 1
+                LOG.info('历史迁移: 专辑 %s [%s] 目录已移至展示信息区 %s',
+                         row['data_id'], row['title'], target)
+                # Tidy up: drop the library folder once it holds nothing.
+                parent = src.parent
+                if (parent.is_dir() and parent != self.root
+                        and not any(parent.iterdir())):
+                    parent.rmdir()
+            except OSError as exc:
+                LOG.warning('历史迁移失败 %s: %s', src, exc)
+        if moved:
+            LOG.info('历史数据迁移完成: %d 个未订阅专辑目录已移至 %s',
+                     moved, self.albums_dir)
+
+    def _legacy_display_payload(self, row: dict, folder: Path,
+                                library: str = '') -> dict:
+        """album.json for a migrated pre-sidecar folder.
+
+        The DB row carries most display fields; plot/year/tags are recovered
+        from the migrated tvshow.nfo when it is readable (best effort -- the
+        next full sync rewrites the file with fresh site data anyway).
+        """
+        album = {
+            'id': int(row['data_id']),
+            'category': row['category'],
+            'title': row['title'],
+            'plot': '',
+            'year': 0,
+            'tags': [],
+            'episode_count': int(row['episode_count'] or 0),
+            'ended': bool(row['ended']),
+            # Old posters sat beside the shell; no source URL survives, but
+            # the poster file itself moves along with the folder.
+            'cover_url': '',
+            'site_name': row['site_name'],
+            'origin_site': row['origin_site'] or '',
+            'subscribe': bool(row['subscribe']),
+        }
+        try:
+            nfo = folder / 'tvshow.nfo'
+            if nfo.is_file():
+                from xml.etree.ElementTree import parse
+                root = parse(nfo).getroot()
+                def text(name: str) -> str:
+                    node = root.find(name)
+                    return (node.text or '').strip() if node is not None else ''
+                album['plot'] = text('plot')
+                album['title'] = text('title') or album['title']
+                album['year'] = int(text('year') or 0)
+                album['tags'] = [g.text.strip() for g in root.findall('genre')
+                                 if g.text and g.text.strip()]
+        except Exception as exc:
+            LOG.debug('迁移读取 tvshow.nfo 失败 %s: %s', folder, exc)
+        return {
+            'album': album,
+            'category': row['category'],
+            'library': library or folder.parent.name,
+            'site': row['site_name'],
+        }
+
+    def _category_for(self, site: IAiShortVideoSite, album: Album) -> Category:
+        return next((c for c in site.categories if c.name == album.category),
+                    site.categories[0])
+
+    def save_display_info(self, site: IAiShortVideoSite, album: Album,
+                          row_key: tuple[str, int] | None = None) -> None:
+        """Keep the fields the WebUI needs for an album that has no media.
+
+        Unsubscribed albums and albums whose downloads all failed never get a
+        folder in the media root, so Emby is not polluted by empty shells.
+        Their display data (full album JSON plus a poster) lives beside the
+        state DB instead, under ``<data>/albums/<site>-<id>/``.  ``row_key``
+        is the current DB identity (site_name, data_id) so the sidecar folder
+        matches the route the WebUI resolves, even when ownership flipped to
+        this row from another site during the metadata phase.
+        """
+        site_name, data_id = row_key or (album.site_name, album.id)
+        target = self._display_dir(site_name, data_id)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            category = self._category_for(site, album)
+            self._write_display_json(target, {
+                'album': asdict(album),
+                'category': category.name,
+                'library': category.library,
+                'studio': site.studio,
+                'site': site.name,
+            })
+            poster = target / 'poster.jpg'
+            if not valid_cover(poster):
+                site.save_cover(album.id, poster, album.cover_url)
+            LOG.debug('album=%s 展示信息已保存: %s', album.id, target)
+        except Exception as exc:
+            LOG.warning('album=%s 展示信息保存失败: %s', album.id, exc)
+
+    def _write_display_json(self, target: Path, payload: dict) -> None:
+        payload = dict(payload,
+                       updated_at=datetime.now(timezone.utc).isoformat())
+        (target / 'album.json').write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    def remove_display_info(self, site_name: str, data_id: int) -> None:
+        """Drop the sidecar once the album has a real media folder."""
+        target = self._display_dir(site_name, data_id)
+        if not target.is_dir():
+            return
+        try:
+            # A migrated sidecar keeps the legacy folder tree (Season 01/
+            # included), so remove recursively.
+            shutil.rmtree(target)
+            LOG.debug('album=%s 已有媒体目录，移除展示信息: %s', data_id, target)
+        except OSError as exc:
+            LOG.warning('album=%s 展示信息清理失败: %s', data_id, exc)
+
+    def settle_display_files(self, site: IAiShortVideoSite, album: Album,
+                             album_pk: int, album_dir: Path,
+                             done: int) -> None:
+        """Route display data by whether this album actually holds content.
+
+        ``done`` counts videos adopted or downloaded by the current run; a
+        ``tvshow.nfo`` on disk means earlier runs already put videos in the
+        media folder (even when this one downloaded nothing new).  The sidecar
+        is keyed by the state-DB row identity: when cross-site dedup moved
+        this row's ownership to another site, the WebUI resolves the album
+        under the *stored* site/data_id, not this site's.
+        """
+        row = self.state.album_row_by_pk(album_pk)
+        row_key = ((row['site_name'], int(row['data_id']))
+                   if row else (album.site_name, album.id))
+        # A cross-site takeover can leave a sidecar under this site's own key
+        # from a previous run; whichever branch runs, that key is orphaned.
+        if row_key != (album.site_name, album.id):
+            self.remove_display_info(album.site_name, album.id)
+        has_videos = self._dir_has_videos(album_dir)
+        if done or has_videos:
+            self.remove_display_info(*row_key)
+        else:
+            # Nothing downloaded: a failed attempt still mkdir'ed Season 01
+            # through download_hls, and legacy builds even left a tvshow.nfo
+            # here, so with no video on disk the album folder is a shell --
+            # drop it and keep display data in the sidecar only.  Only the
+            # owning row's folder is removed, and only when it contains just
+            # what this program generates (NFO/poster/empty season dirs), so
+            # user-placed extras never disappear.
+            try:
+                if (row_key == (album.site_name, album.id)
+                        and self._is_generated_shell(album_dir)):
+                    shutil.rmtree(album_dir)
+                    parent = album_dir.parent
+                    if (parent.is_dir() and parent != self.root
+                            and not any(parent.iterdir())):
+                        parent.rmdir()
+            except OSError as exc:
+                LOG.debug('album=%s 空壳目录清理失败: %s', album.id, exc)
+            self.save_display_info(site, album, row_key)
 
     def download_album(self, site: IAiShortVideoSite, album: Album,
                        album_pk: int, album_dir: Path, *,
@@ -274,8 +533,13 @@ class Archiver:
         whether this site may download the album.  Automatic tasks (``force``
         is False) only download subscribed albums; a manually triggered single
         album (``--only-id`` / WebUI 单专辑) bypasses the subscription check.
+
+        ``tvshow.nfo``, the poster and episode NFOs are produced here and only
+        once the album actually holds content (a video downloaded or an
+        existing valid file adopted).  Albums that end this run without any
+        video keep no files in the media root; the caller routes their display
+        data to the sidecar via :meth:`settle_display_files`.
         """
-        season_dir = album_dir / 'Season 01'
         limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
         if not self._download_allowed(site, album_pk):
             LOG.info('album=%s [%s] 归属站点不是 %s，仅更新元数据，不下载',
@@ -285,12 +549,31 @@ class Archiver:
         if not force and not (row and int(row['subscribe'] or 0)):
             LOG.info('album=%s [%s] 未订阅，自动任务跳过下载', album.id, album.title)
             return 0, []
+        season_dir = album_dir / 'Season 01'
         done = 0
         failed_episodes: list[int] = []
         pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album_pk, n)]
         if pending:
             LOG.info('album=%s [%s] 开始下载: 待下载 %d/%d 集',
                      album.id, album.title, len(pending), limit)
+        # tvshow.nfo alone is not proof of content: legacy builds wrote it for
+        # shells whose downloads all failed.  Videos on disk are.
+        pre_existing = ((album_dir / 'tvshow.nfo').is_file()
+                        and self._dir_has_videos(album_dir))
+        show_files_done = False
+
+        def ensure_show_files() -> None:
+            # tvshow.nfo and the poster accompany the first video that
+            # actually lands in this folder during this run; writers are
+            # content-deduped, so repeated calls within one run are cheap.
+            nonlocal show_files_done
+            if not show_files_done:
+                write_tvshow_nfo(album_dir / 'tvshow.nfo', album, studio=site.studio)
+                poster = album_dir / 'poster.jpg'
+                if not valid_cover(poster):
+                    LOG.info('album=%s 封面缺失，开始获取', album.id)
+                    self._sync_cover(site, album, poster)
+                show_files_done = True
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
@@ -300,6 +583,7 @@ class Archiver:
                 # the sidecar next to the video it actually describes.
                 recorded = self._recorded_video_path(album_pk, number) or video
                 if not recorded.with_suffix('.nfo').exists():
+                    ensure_show_files()
                     write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
                                       studio=site.studio)
                 done += 1
@@ -308,11 +592,8 @@ class Archiver:
             # A rename on the site must not trigger a re-download of episodes
             # that are already sitting in this folder under the old name.
             existing = self._find_episode_video(season_dir, number)
-            if existing is None:
-                write_episode_nfo(video.with_suffix('.nfo'), album, ep,
-                                  studio=site.studio)
-                if video.exists():
-                    existing = video
+            if existing is None and video.exists():
+                existing = video
             if existing is not None:
                 LOG.info('album=%s ep=%s 发现已有文件，校验中: %s',
                          album.id, number, existing.name)
@@ -322,6 +603,7 @@ class Archiver:
                         self.state.mark_episode(album_pk, number, str(existing), 'done',
                                                 info.get('size', 0))
                         if not existing.with_suffix('.nfo').exists():
+                            ensure_show_files()
                             write_episode_nfo(existing.with_suffix('.nfo'), album,
                                               ep, studio=site.studio)
                         done += 1
@@ -356,6 +638,9 @@ class Archiver:
                         timeout=self.episode_timeout)
                     self.state.mark_episode(album_pk, number, str(video), 'done',
                                             info.get('size', 0))
+                    ensure_show_files()
+                    write_episode_nfo(video.with_suffix('.nfo'), album, ep,
+                                      studio=site.studio)
                     done += 1
                     succeeded = True
                     size_mb = (info.get('size', 0) or 0) / (1024 * 1024)
@@ -388,6 +673,12 @@ class Archiver:
                 failed_episodes.append(number)
                 LOG.error('album=%s ep=%s giving up after %s attempt(s): %s',
                           album.id, number, attempt, last)
+        if pre_existing:
+            # An album folder that already carries tvshow.nfo has content from
+            # an earlier run: refresh its show files so a Continuing -> Ended
+            # flip (or a title change) still reaches Emby even when this sync
+            # added no new episode.
+            ensure_show_files()
         if pending and done == limit:
             LOG.info('album=%s [%s] 全部 %d 集已下载完毕', album.id, album.title, limit)
         if failed_episodes:
@@ -460,6 +751,8 @@ class Archiver:
                     LOG.exception('重试 album=%s (site=%s) 下载失败: %s',
                                   album_id, site.name, exc)
                     continue
+                self.settle_display_files(site, album, album_pk,
+                                          Path(result['directory']), done)
                 result['episodes_done'] = done
                 if failed_episodes:
                     result['failed_episodes'] = failed_episodes
@@ -469,6 +762,11 @@ class Archiver:
 
     def scan(self, *, metadata_only=False, only_id=None, only_site=None,
              max_albums=None, max_episodes=None):
+        # First compatibility pass for pre-sidecar layouts (cheap check when
+        # already migrated).  --only-id debug runs and --metadata-only (whose
+        # whole point is writing NFOs/covers into the media library) skip it.
+        if only_id is None and not metadata_only:
+            self.migrate_legacy_display_dirs()
         force = only_id is not None
         if only_id is not None:
             batches = self._iter_only_id(only_id, only_site)
@@ -540,6 +838,7 @@ class Archiver:
                     LOG.exception('download album %s (site=%s) failed: %s',
                                   album.id, site.name, exc)
                     continue
+                self.settle_display_files(site, album, album_pk, album_dir, done)
                 result['episodes_done'] = done
                 if failed_episodes:
                     result['failed_episodes'] = failed_episodes

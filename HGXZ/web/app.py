@@ -59,6 +59,32 @@ def set_shared_state(state: StateDB, log_buf: LogBuffer, archiver_holder: list,
     _metadata_only = metadata_only
 
 
+def _display_dir() -> Path | None:
+    """Sidecar folder for albums without media (``<data>/albums``)."""
+    if not _archiver_ref:
+        return None
+    return getattr(_archiver_ref[0], 'albums_dir', None)
+
+
+def _display_poster(site_name: str, data_id: int) -> Path | None:
+    albums_dir = _display_dir()
+    if albums_dir is None:
+        return None
+    return albums_dir / f'{site_name}-{data_id}' / 'poster.jpg'
+
+
+def _poster_sidecar_ok(site_name: str, data_id: int) -> bool:
+    poster = _display_poster(site_name, data_id)
+    return bool(poster) and _file_ok(poster)
+
+
+def _file_ok(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     yield
@@ -125,22 +151,27 @@ def create_app() -> FastAPI:
             return JSONResponse({'error': 'not found'}, 404)
         result.update(_state_db.episode_stats(int(result['id'])))
         directory = result.get('directory') or ''
-        result['poster_available'] = bool(directory) and (Path(directory) / 'poster.jpg').is_file()
+        result['poster_available'] = (
+            (bool(directory) and _file_ok(Path(directory) / 'poster.jpg'))
+            or _poster_sidecar_ok(site_name, data_id))
         return result
 
     @app.get('/api/albums/{site_name}/{data_id}/poster')
     async def album_poster(site_name: str, data_id: int):
-        """Serve the scraped poster so the library list can show real covers."""
+        """Serve the scraped poster so the library list can show real covers.
+
+        Albums that never downloaded anything keep their cover in the
+        ``<data>/albums/<site>-<id>`` sidecar instead of a media folder.
+        """
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         row = _state_db.album_row(site_name, data_id)
-        if not row or not row['directory']:
+        if not row:
             return JSONResponse({'error': 'not found'}, 404)
-        poster = Path(row['directory']) / 'poster.jpg'
-        try:
-            if not poster.is_file() or poster.stat().st_size == 0:
-                return JSONResponse({'error': 'not found'}, 404)
-        except OSError:
+        poster = Path(row['directory']) / 'poster.jpg' if row['directory'] else None
+        if poster is None or not _file_ok(poster):
+            poster = _display_poster(site_name, data_id)
+        if poster is None or not _file_ok(poster):
             return JSONResponse({'error': 'not found'}, 404)
         return FileResponse(poster, media_type='image/jpeg',
                             headers={'Cache-Control': 'max-age=3600'})

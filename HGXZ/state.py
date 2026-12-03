@@ -209,6 +209,12 @@ class StateDB:
             return [dict(x) for x in self.conn.execute(
                 'SELECT * FROM j_albums WHERE ended=0 ORDER BY id')]
 
+    def albums_with_directory(self) -> list[dict]:
+        """Every album row that points at a folder (migration check)."""
+        with self._lock:
+            return [dict(x) for x in self.conn.execute(
+                "SELECT * FROM j_albums WHERE directory <> '' ORDER BY id")]
+
     # ---- WebUI query methods ----
 
     _ALBUM_FROM = '''
