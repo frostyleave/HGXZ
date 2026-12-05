@@ -7,6 +7,9 @@
     "failure_cooldown_hours": 24,
     "episode_timeout": 1800
   },
+  "filter": {
+    "blocked_tags": ["男同"]
+  },
   "state": {
     "database": "/data/state.sqlite3"
   },

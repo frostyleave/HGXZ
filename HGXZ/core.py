@@ -10,6 +10,17 @@ from xml.etree.ElementTree import Element, ElementTree, SubElement, indent
 # adapters apart even when their numeric IDs collide.
 ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[([A-Za-z0-9_-]+)-(\d+)\]$')
 
+# Default tag blocklist; config.json's ``filter.blocked_tags`` overrides it.
+DEFAULT_BLOCKED_TAGS = ('男同',)
+
+
+def tags_blocked(tags: list[str] | tuple[str, ...] | None,
+                 blocked_tags: tuple[str, ...] | list[str]) -> bool:
+    """Whether any tag contains one of ``blocked_tags``."""
+    return any(blocked in str(tag)
+               for tag in (tags or ())
+               for blocked in blocked_tags)
+
 
 @dataclass
 class Album:

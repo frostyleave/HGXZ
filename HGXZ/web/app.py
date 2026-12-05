@@ -259,6 +259,35 @@ def create_app() -> FastAPI:
                 'failed_episodes': sum(int(t['failed_count'] or 0)
                                        for t in targets)}
 
+    @app.post('/api/remove-blocked')
+    async def remove_blocked():
+        """Delete albums whose tags hit the configured blocklist.
+
+        Blocks the sync slot while the media folders, sidecars and DB rows are
+        removed in a worker thread; the request returns the removal summary so
+        the UI can refresh immediately.
+        """
+        if not _state_db or not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        targets = _state_db.blocked_albums()
+        if not targets:
+            return {'status': 'noop', 'albums': 0, 'episodes': 0,
+                    'directories': 0}
+        archiver = _archiver_ref[0]
+        if not try_acquire_sync():
+            return JSONResponse({'error': '同步正在进行中'}, 409)
+        try:
+            result = await asyncio.to_thread(archiver.remove_blocked_albums)
+            mark_sync_finished()
+        except Exception as exc:
+            _sync_status['last_error'] = str(exc)
+            LOG.exception('移除标签屏蔽资源失败: %s', exc)
+            return JSONResponse({'error': str(exc)}, 500)
+        finally:
+            release_sync()
+        LOG.info('移除标签屏蔽资源完成: %s', result)
+        return {'status': 'done', **result}
+
     @app.post('/api/scan-existing')
     async def scan_existing_api():
         if not _archiver_ref:
@@ -304,6 +333,7 @@ def create_app() -> FastAPI:
             'recheck_days': archiver.recheck_days,
             'failure_cooldown_hours': archiver.failure_cooldown_hours,
             'episode_timeout': archiver.episode_timeout,
+            'blocked_tags': list(getattr(archiver, 'blocked_tags', [])),
         }
 
     @app.get('/api/sync-status')

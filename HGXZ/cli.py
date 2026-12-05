@@ -16,9 +16,11 @@ from pathlib import Path
 
 from .core import (
     Album,
+    DEFAULT_BLOCKED_TAGS,
     Episode,
     build_episode_filename,
     sanitize_filename,
+    tags_blocked,
     write_episode_nfo,
     write_tvshow_nfo,
 )
@@ -38,7 +40,20 @@ class Archiver:
         self.sites: list[IAiShortVideoSite] = create_sites()
         self.root = Path(config['download']['root'])
         db_path = Path(config['state']['database'])
-        self.state = StateDB(db_path)
+        # Tag blocklist is operator-configurable; the key may be a single
+        # string or a list.  Absent key keeps the historical default.
+        raw_blocked = (config.get('filter') or {}).get('blocked_tags')
+        if raw_blocked is None:
+            self.blocked_tags = list(DEFAULT_BLOCKED_TAGS)
+        elif isinstance(raw_blocked, str):
+            self.blocked_tags = [raw_blocked.strip()] if raw_blocked.strip() else []
+        elif isinstance(raw_blocked, (list, tuple)):
+            self.blocked_tags = [str(tag).strip() for tag in raw_blocked
+                                 if str(tag).strip()]
+        else:
+            LOG.warning('filter.blocked_tags 配置格式无效，使用默认值: %r', raw_blocked)
+            self.blocked_tags = list(DEFAULT_BLOCKED_TAGS)
+        self.state = StateDB(db_path, self.blocked_tags)
         # Display info (JSON + poster) for albums that have no media folder
         # yet lives next to the state DB instead of inside the media root, so
         # Emby never sees empty shells.
@@ -51,6 +66,7 @@ class Archiver:
         LOG.info('媒体目录: %s', self.root)
         LOG.info('状态库: %s', config['state']['database'])
         LOG.info('展示信息目录: %s', self.albums_dir)
+        LOG.info('标签屏蔽: %s', ', '.join(self.blocked_tags) or '无')
         for site in self.sites:
             LOG.info('站点: %s (%s) 分类: %s', site.name,
                      ', '.join(site.base_urls),
@@ -222,6 +238,13 @@ class Archiver:
         LOG.info('album=%s [%s] 站点=%s 分类=%s, 共 %d 集, %s',
                  album.id, album.title, site.name, album.category,
                  album.episode_count, '已完结' if album.ended else '连载中')
+        if tags_blocked(album.tags, self.blocked_tags):
+            # Never insert or download blocked albums; an existing row still
+            # learns its tags so the WebUI filters it out.
+            self.state.set_album_tags(album.site_name, album.id, album.tags)
+            LOG.info('album=%s [%s] 标签命中屏蔽词，跳过', album.id, album.title)
+            return {'album_id': album.id, 'skipped': True,
+                    'reason': 'blocked_tag'}, None, None
         cat_match = next((c for c in site.categories if c.name == album.category), None)
         if cat_match:
             category = cat_match
@@ -237,7 +260,8 @@ class Archiver:
             album.id, album.category, album.title,
             album.episode_count, album.ended, str(candidate),
             site_name=album.site_name, origin_site=album.origin_site,
-            online_at=album.online_at, updated_at=album.updated_at)
+            online_at=album.online_at, updated_at=album.updated_at,
+            tags=album.tags)
         if resolved is None:
             LOG.info('album=%s [%s] 与其他站点同名且非本站原创，站点 %s 不更新',
                      album.id, album.title, site.name)
@@ -480,6 +504,54 @@ class Archiver:
             LOG.debug('album=%s 已有媒体目录，移除展示信息: %s', data_id, target)
         except OSError as exc:
             LOG.warning('album=%s 展示信息清理失败: %s', data_id, exc)
+
+    def remove_blocked_albums(self) -> dict:
+        """Delete blocked albums, their episode rows and their media folders.
+
+        The blocklist comes from ``config.json`` (``filter.blocked_tags``).
+        Media folders outside the configured media root are never deleted,
+        and each album's display sidecar under ``<data>/albums`` is removed
+        as well.
+        """
+        rows = self.state.blocked_albums()
+        albums = episodes = directories = 0
+        root = self.root.resolve()
+        for row in rows:
+            site_name = row['site_name']
+            data_id = int(row['data_id'])
+            directory = (row.get('directory') or '').strip()
+            if directory:
+                path = Path(directory).resolve()
+                try:
+                    inside = path.is_relative_to(root)
+                except ValueError:
+                    inside = False
+                if not inside:
+                    LOG.warning('album=%s 媒体目录不在媒体根内，跳过删除: %s',
+                                data_id, directory)
+                else:
+                    try:
+                        if path.is_dir() and path != root:
+                            shutil.rmtree(path)
+                            directories += 1
+                            parent = path.parent
+                            if (parent.is_dir() and parent != root
+                                    and not any(parent.iterdir())):
+                                parent.rmdir()
+                    except OSError as exc:
+                        LOG.warning('album=%s 媒体目录移除失败: %s', data_id, exc)
+            sidecar = self._display_dir(site_name, data_id)
+            try:
+                if sidecar.is_dir():
+                    shutil.rmtree(sidecar)
+                    directories += 1
+            except OSError as exc:
+                LOG.warning('album=%s 展示信息移除失败: %s', data_id, exc)
+            episodes += self.state.delete_album(int(row['id']))
+            albums += 1
+            LOG.info('已移除屏蔽资源: %s-%s [%s]', site_name, data_id, row['title'])
+        return {'albums': albums, 'episodes': episodes,
+                'directories': directories}
 
     def settle_display_files(self, site: IAiShortVideoSite, album: Album,
                              album_pk: int, album_dir: Path,
