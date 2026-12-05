@@ -58,6 +58,9 @@ class StateDB:
           updated_at TEXT NOT NULL DEFAULT '',
           -- Site tags as a JSON array (empty string when the source has none).
           tags TEXT NOT NULL DEFAULT '',
+          -- Soft-delete flag: the row and episode history stay, but the album
+          -- is skipped by sync and hidden from the WebUI.
+          deleted INTEGER NOT NULL DEFAULT 0,
           subscribe INTEGER NOT NULL DEFAULT 0,
           last_checked_at TEXT,
           last_changed_at TEXT
@@ -78,14 +81,20 @@ class StateDB:
         CREATE INDEX IF NOT EXISTS idx_j_albums_site_name ON j_albums(site_name);
         CREATE INDEX IF NOT EXISTS idx_j_albums_origin_site ON j_albums(origin_site);
         ''')
-        # Existing state databases predate the site-time/tag columns; add them
-        # in place instead of requiring a fresh database.
+        # Existing state databases predate later columns; add them in place
+        # instead of requiring a fresh database.
         existing = {row['name'] for row in
                     self.conn.execute('PRAGMA table_info(j_albums)')}
-        for column in ('online_at', 'updated_at', 'tags'):
+        migrations = {
+            'online_at': "TEXT NOT NULL DEFAULT ''",
+            'updated_at': "TEXT NOT NULL DEFAULT ''",
+            'tags': "TEXT NOT NULL DEFAULT ''",
+            'deleted': 'INTEGER NOT NULL DEFAULT 0',
+        }
+        for column, ddl in migrations.items():
             if column not in existing:
                 self.conn.execute(
-                    f"ALTER TABLE j_albums ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+                    f'ALTER TABLE j_albums ADD COLUMN {column} {ddl}')
         self.conn.commit()
 
     @staticmethod
@@ -218,6 +227,16 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount > 0
 
+    def mark_album_deleted(self, site_name: str, data_id: int) -> bool:
+        """Soft-delete an album: keep its row/history, hide it everywhere."""
+        with self._lock:
+            cursor = self.conn.execute(
+                'UPDATE j_albums SET deleted=1, subscribe=0 '
+                'WHERE site_name=? AND data_id=?',
+                (site_name, data_id))
+            self.conn.commit()
+            return cursor.rowcount > 0
+
     def set_album_tags(self, site_name: str, data_id: int,
                        tags: list[str]) -> bool:
         """Store tags for an already-known album; False when it is unknown.
@@ -300,13 +319,14 @@ class StateDB:
     def unfinished_albums(self) -> list[dict]:
         with self._lock:
             return [dict(x) for x in self.conn.execute(
-                'SELECT * FROM j_albums WHERE ended=0 ORDER BY id')]
+                'SELECT * FROM j_albums WHERE ended=0 AND deleted=0 ORDER BY id')]
 
     def albums_with_directory(self) -> list[dict]:
         """Every album row that points at a folder (migration check)."""
         with self._lock:
             return [dict(x) for x in self.conn.execute(
-                "SELECT * FROM j_albums WHERE directory <> '' ORDER BY id")]
+                "SELECT * FROM j_albums WHERE directory <> '' AND deleted=0 "
+                'ORDER BY id')]
 
     # ---- WebUI query methods ----
 
@@ -348,7 +368,7 @@ class StateDB:
                      search: str | None, origin: str | None,
                      subscribe: bool | None = None) -> tuple[str, list]:
         """Shared WHERE clause for the WebUI album list and its count."""
-        where = ['1=1']
+        where = ['1=1', 'a.deleted = 0']
         params: list = []
         blocked_sql, blocked_params = self._blocked_clause('a')
         where.append(blocked_sql)
@@ -410,7 +430,7 @@ class StateDB:
 
     def album_with_episodes(self, site_name: str, data_id: int) -> dict | None:
         album = self.album_row(site_name, data_id)
-        if not album or self._row_blocked(album):
+        if not album or album['deleted'] or self._row_blocked(album):
             return None
         album_pk = int(album['id'])
         with self._lock:
@@ -432,41 +452,42 @@ class StateDB:
         blocked_a, blocked_a_params = self._blocked_clause('a')
         with self._lock:
             albums = self.conn.execute(
-                f'SELECT COUNT(*) AS c FROM j_albums WHERE {blocked}',
-                blocked_params).fetchone()['c']
+                f'SELECT COUNT(*) AS c FROM j_albums WHERE {blocked} '
+                f'AND deleted=0', blocked_params).fetchone()['c']
             total = self.conn.execute(
                 f'SELECT COALESCE(SUM(episode_count), 0) AS c FROM j_albums '
-                f'WHERE {blocked}', blocked_params).fetchone()['c']
+                f'WHERE {blocked} AND deleted=0', blocked_params).fetchone()['c']
             done = self.conn.execute(
                 f'''SELECT COUNT(*) AS c FROM j_episodes e
                     JOIN j_albums a ON a.id = e.album_id
-                    WHERE e.status='done' AND {blocked_a}''',
+                    WHERE e.status='done' AND {blocked_a} AND a.deleted=0''',
                 blocked_a_params).fetchone()['c']
             failed = self.conn.execute(
                 f'''SELECT COUNT(*) AS c FROM j_episodes e
                     JOIN j_albums a ON a.id = e.album_id
-                    WHERE e.status='failed' AND {blocked_a}''',
+                    WHERE e.status='failed' AND {blocked_a} AND a.deleted=0''',
                 blocked_a_params).fetchone()['c']
             ended = self.conn.execute(
-                f'SELECT COUNT(*) AS c FROM j_albums WHERE ended=1 AND {blocked}',
-                blocked_params).fetchone()['c']
+                f'SELECT COUNT(*) AS c FROM j_albums WHERE ended=1 '
+                f'AND {blocked} AND deleted=0', blocked_params).fetchone()['c']
             complete = self.conn.execute(f'''
                 SELECT COUNT(*) AS c FROM j_albums a
                 JOIN (SELECT album_id, SUM(CASE WHEN status='done' THEN 1 ELSE 0 END) AS d
                       FROM j_episodes GROUP BY album_id) e ON e.album_id = a.id
-                WHERE a.episode_count > 0 AND e.d >= a.episode_count AND {blocked_a}
+                WHERE a.episode_count > 0 AND e.d >= a.episode_count
+                  AND {blocked_a} AND a.deleted=0
             ''', blocked_a_params).fetchone()['c']
             bytes_total = self.conn.execute(
                 f'''SELECT COALESCE(SUM(e.size_bytes), 0) AS c FROM j_episodes e
                     JOIN j_albums a ON a.id = e.album_id
-                    WHERE e.status='done' AND {blocked_a}''',
+                    WHERE e.status='done' AND {blocked_a} AND a.deleted=0''',
                 blocked_a_params).fetchone()['c']
             categories = [row['category'] for row in self.conn.execute(
                 f'SELECT DISTINCT category FROM j_albums WHERE {blocked} '
-                f'ORDER BY category', blocked_params)]
+                f'AND deleted=0 ORDER BY category', blocked_params)]
             subscribed = self.conn.execute(
-                f'SELECT COUNT(*) AS c FROM j_albums WHERE subscribe=1 AND {blocked}',
-                blocked_params).fetchone()['c']
+                f'SELECT COUNT(*) AS c FROM j_albums WHERE subscribe=1 '
+                f'AND {blocked} AND deleted=0', blocked_params).fetchone()['c']
             return {
                 'albums': albums,
                 'subscribed_albums': subscribed,
@@ -524,7 +545,7 @@ class StateDB:
           FROM j_albums a
           WHERE EXISTS (SELECT 1 FROM j_episodes e
                         WHERE e.album_id=a.id AND {where})
-            AND {blocked_sql}
+            AND {blocked_sql} AND a.deleted=0
           ORDER BY a.id
         '''
         with self._lock:

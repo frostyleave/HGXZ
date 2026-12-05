@@ -156,6 +156,9 @@ def create_app() -> FastAPI:
         subscribed albums."""
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
+        row = _state_db.album_row(site_name, data_id)
+        if not row or row['deleted']:
+            return JSONResponse({'error': 'not found'}, 404)
         if not _state_db.set_subscribe(site_name, data_id, subscribe):
             return JSONResponse({'error': 'not found'}, 404)
         return {'site_name': site_name, 'data_id': data_id,
@@ -175,6 +178,36 @@ def create_app() -> FastAPI:
             or _poster_sidecar_ok(site_name, data_id))
         return result
 
+    @app.post('/api/albums/{site_name}/{data_id}/delete')
+    async def delete_album(site_name: str, data_id: int):
+        """Soft-delete one album: remove its media files, keep the DB record.
+
+        The sync slot is held while files are deleted so a concurrent sync
+        cannot recreate the album's folder mid-removal.
+        """
+        if not _state_db or not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        row = _state_db.album_row(site_name, data_id)
+        if not row or row['deleted']:
+            return JSONResponse({'error': 'not found'}, 404)
+        archiver = _archiver_ref[0]
+        if not try_acquire_sync():
+            return JSONResponse({'error': '同步正在进行中'}, 409)
+        try:
+            result = await asyncio.to_thread(
+                archiver.delete_album, site_name, data_id)
+            mark_sync_finished()
+        except Exception as exc:
+            _sync_status['last_error'] = str(exc)
+            LOG.exception('删除专辑失败: %s', exc)
+            return JSONResponse({'error': str(exc)}, 500)
+        finally:
+            release_sync()
+        if not result:
+            return JSONResponse({'error': 'not found'}, 404)
+        LOG.info('删除专辑完成: %s', result)
+        return {'status': 'deleted', **result}
+
     @app.get('/api/albums/{site_name}/{data_id}/poster')
     async def album_poster(site_name: str, data_id: int):
         """Serve the scraped poster so the library list can show real covers.
@@ -185,7 +218,7 @@ def create_app() -> FastAPI:
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         row = _state_db.album_row(site_name, data_id)
-        if not row:
+        if not row or row['deleted']:
             return JSONResponse({'error': 'not found'}, 404)
         poster = Path(row['directory']) / 'poster.jpg' if row['directory'] else None
         if poster is None or not _file_ok(poster):

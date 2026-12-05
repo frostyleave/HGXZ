@@ -711,10 +711,12 @@ function showDetail(el){
   const site = el.dataset.site, albumId = el.dataset.id;
   if (currentAlbum === null) {
     // Save the tab and scroll position on the entry we are leaving, so the
-    // browser can restore them when the user goes back.
-    history.replaceState({tab: currentTabName(), scrollY: window.scrollY},
-                         '', location.href);
-    history.pushState({detail: true}, '', albumPagePath(site, albumId));
+    // browser can restore them when the user goes back.  The detail entry
+    // keeps the same values for actions that replace it (e.g. deletion).
+    const tab = currentTabName(), scrollY = window.scrollY;
+    history.replaceState({tab, scrollY}, '', location.href);
+    history.pushState({detail: true, tab, scrollY},
+                      '', albumPagePath(site, albumId));
   }
   openDetail(site, albumId);
 }
@@ -814,6 +816,7 @@ async function loadDetail(site, albumId){
                 <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="syncAlbum(this)">🔄 同步此专辑</button>
                 <button class="btn btn-ghost btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${a.subscribe ? 1 : 0}" onclick="toggleSubscribe(this, true)">${a.subscribe ? '★ 已订阅' : '☆ 订阅'}</button>
                 <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="retryAlbum(this)">🔁 重置失败</button>
+                <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="deleteAlbum(this)">🗑 删除此专辑</button>
               </div>
             </div>
           </div>
@@ -899,6 +902,33 @@ async function retryAlbum(el){
       loadAlbums();
     }
   } catch(e) { toast('操作失败：' + e.message, true); }
+}
+async function deleteAlbum(el){
+  const site = el.dataset.site, id = el.dataset.id;
+  if (!confirm('删除该专辑及其已下载的视频？数据会标记为已删除，前端不再展示。')) return;
+  el.disabled = true;
+  try {
+    const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/delete`,
+                        {method: 'POST'});
+    toast(r.directories ? `已删除，清理 ${r.directories} 个目录` : '已删除');
+    if (currentAlbum && currentAlbum.site === site &&
+        String(currentAlbum.id) === String(id)) {
+      // Replace the deleted album's history entry with its origin page so
+      // browser forward cannot reopen it.
+      const state = history.state || {};
+      const tab = state.tab || currentTabName();
+      history.replaceState({tab}, '', '/');
+      closeDetailView();
+      switchTab(tab, {fromHistory: true, scrollY: state.scrollY});
+    } else if (document.getElementById('page-dashboard').classList.contains('active')) {
+      loadDashboard();
+    } else if (document.getElementById('page-albums').classList.contains('active')) {
+      loadAlbums();
+    }
+  } catch(e) {
+    toast('删除失败：' + e.message, true);
+    el.disabled = false;
+  }
 }
 function showRetryResult(r){
   if (r.status === 'started') {

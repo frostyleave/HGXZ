@@ -56,6 +56,9 @@ def scan_existing(root: Path, state: StateDB,
             # must survive the scan -- otherwise every completed album gets
             # re-fetched on every sync forever.
             existing = state.album_row(dir_site, album_id)
+            if existing is not None and int(existing['deleted'] or 0):
+                LOG.info('album=%s [%s] 已标记删除，跳过扫描', album_id, title)
+                continue
             ended = bool(existing['ended']) if existing else False
 
             season_dir = album_dir / 'Season 01'

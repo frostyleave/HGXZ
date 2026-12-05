@@ -238,6 +238,11 @@ class Archiver:
         LOG.info('album=%s [%s] 站点=%s 分类=%s, 共 %d 集, %s',
                  album.id, album.title, site.name, album.category,
                  album.episode_count, '已完结' if album.ended else '连载中')
+        existing = self.state.album_row(album.site_name, album.id)
+        if existing is not None and int(existing['deleted'] or 0):
+            LOG.info('album=%s [%s] 已标记删除，跳过', album.id, album.title)
+            return {'album_id': album.id, 'skipped': True,
+                    'reason': 'deleted'}, None, None
         if tags_blocked(album.tags, self.blocked_tags):
             # Never insert or download blocked albums; an existing row still
             # learns its tags so the WebUI filters it out.
@@ -505,6 +510,46 @@ class Archiver:
         except OSError as exc:
             LOG.warning('album=%s 展示信息清理失败: %s', data_id, exc)
 
+    def _remove_album_files(self, site_name: str, data_id: int,
+                            directory: str) -> int:
+        """Delete one album's media folder and display sidecar.
+
+        Only folders inside the configured media root are removed; the sidecar
+        always lives under ``<data>/albums``.  Returns the number of
+        directories deleted.
+        """
+        directories = 0
+        root = self.root.resolve()
+        directory = (directory or '').strip()
+        if directory:
+            path = Path(directory).resolve()
+            try:
+                inside = path.is_relative_to(root)
+            except ValueError:
+                inside = False
+            if not inside:
+                LOG.warning('album=%s 媒体目录不在媒体根内，跳过删除: %s',
+                            data_id, directory)
+            else:
+                try:
+                    if path.is_dir() and path != root:
+                        shutil.rmtree(path)
+                        directories += 1
+                        parent = path.parent
+                        if (parent.is_dir() and parent != root
+                                and not any(parent.iterdir())):
+                            parent.rmdir()
+                except OSError as exc:
+                    LOG.warning('album=%s 媒体目录移除失败: %s', data_id, exc)
+        sidecar = self._display_dir(site_name, data_id)
+        try:
+            if sidecar.is_dir():
+                shutil.rmtree(sidecar)
+                directories += 1
+        except OSError as exc:
+            LOG.warning('album=%s 展示信息移除失败: %s', data_id, exc)
+        return directories
+
     def remove_blocked_albums(self) -> dict:
         """Delete blocked albums, their episode rows and their media folders.
 
@@ -515,43 +560,28 @@ class Archiver:
         """
         rows = self.state.blocked_albums()
         albums = episodes = directories = 0
-        root = self.root.resolve()
         for row in rows:
             site_name = row['site_name']
             data_id = int(row['data_id'])
-            directory = (row.get('directory') or '').strip()
-            if directory:
-                path = Path(directory).resolve()
-                try:
-                    inside = path.is_relative_to(root)
-                except ValueError:
-                    inside = False
-                if not inside:
-                    LOG.warning('album=%s 媒体目录不在媒体根内，跳过删除: %s',
-                                data_id, directory)
-                else:
-                    try:
-                        if path.is_dir() and path != root:
-                            shutil.rmtree(path)
-                            directories += 1
-                            parent = path.parent
-                            if (parent.is_dir() and parent != root
-                                    and not any(parent.iterdir())):
-                                parent.rmdir()
-                    except OSError as exc:
-                        LOG.warning('album=%s 媒体目录移除失败: %s', data_id, exc)
-            sidecar = self._display_dir(site_name, data_id)
-            try:
-                if sidecar.is_dir():
-                    shutil.rmtree(sidecar)
-                    directories += 1
-            except OSError as exc:
-                LOG.warning('album=%s 展示信息移除失败: %s', data_id, exc)
+            directories += self._remove_album_files(
+                site_name, data_id, row.get('directory') or '')
             episodes += self.state.delete_album(int(row['id']))
             albums += 1
             LOG.info('已移除屏蔽资源: %s-%s [%s]', site_name, data_id, row['title'])
         return {'albums': albums, 'episodes': episodes,
                 'directories': directories}
+
+    def delete_album(self, site_name: str, data_id: int) -> dict | None:
+        """Soft-delete an album: remove its files, keep its DB row/history."""
+        row = self.state.album_row(site_name, data_id)
+        if not row:
+            return None
+        directories = self._remove_album_files(site_name, data_id,
+                                               row['directory'] or '')
+        self.state.mark_album_deleted(site_name, data_id)
+        LOG.info('已删除专辑: %s-%s [%s]，清理目录 %d 个',
+                 site_name, data_id, row['title'], directories)
+        return {'albums': 1, 'directories': directories}
 
     def settle_display_files(self, site: IAiShortVideoSite, album: Album,
                              album_pk: int, album_dir: Path,
@@ -619,6 +649,9 @@ class Archiver:
                      album.id, album.title, site.name)
             return 0, []
         row = self.state.album_row_by_pk(album_pk)
+        if row and int(row['deleted'] or 0):
+            LOG.info('album=%s [%s] 已标记删除，跳过下载', album.id, album.title)
+            return 0, []
         if not force and not (row and int(row['subscribe'] or 0)):
             LOG.info('album=%s [%s] 未订阅，自动任务跳过下载', album.id, album.title)
             return 0, []
