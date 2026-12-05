@@ -32,6 +32,10 @@ class StateDB:
           directory TEXT NOT NULL DEFAULT '',
           site_name TEXT NOT NULL DEFAULT '',
           origin_site TEXT NOT NULL DEFAULT '',
+          -- Release / last-update times reported by the site, normalized to
+          -- YYYY-MM-DD[ HH:MM[:SS]] so text ordering is chronological.
+          online_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT '',
           subscribe INTEGER NOT NULL DEFAULT 0,
           last_checked_at TEXT,
           last_changed_at TEXT
@@ -52,6 +56,14 @@ class StateDB:
         CREATE INDEX IF NOT EXISTS idx_j_albums_site_name ON j_albums(site_name);
         CREATE INDEX IF NOT EXISTS idx_j_albums_origin_site ON j_albums(origin_site);
         ''')
+        # Existing state databases predate the site-time columns; add them in
+        # place instead of requiring a fresh database.
+        existing = {row['name'] for row in
+                    self.conn.execute('PRAGMA table_info(j_albums)')}
+        for column in ('online_at', 'updated_at'):
+            if column not in existing:
+                self.conn.execute(
+                    f"ALTER TABLE j_albums ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     @staticmethod
@@ -61,7 +73,9 @@ class StateDB:
     def upsert_album(self, data_id: int, category: str, title: str,
                      episode_count: int, ended: bool, directory: str = '',
                      *, site_name: str = '',
-                     origin_site: str = '') -> tuple[int, str] | None:
+                     origin_site: str = '',
+                     online_at: str = '',
+                     updated_at: str = '') -> tuple[int, str] | None:
         """Insert or update one album and resolve cross-site same-title copies.
 
         Identity is ``(site_name, data_id)``: sites have independent album-ID
@@ -84,7 +98,8 @@ class StateDB:
             if row is not None:
                 directory = row['directory'] or directory
                 self._update_album(row, data_id, category, title, episode_count,
-                                   ended, directory, site_name, origin_site, now)
+                                   ended, directory, site_name, origin_site,
+                                   online_at, updated_at, now)
                 self.conn.commit()
                 return int(row['id']), directory
 
@@ -99,7 +114,8 @@ class StateDB:
                     directory = other['directory'] or directory
                     self._update_album(other, data_id, category, title,
                                        episode_count, ended, directory,
-                                       site_name, origin_site, now,
+                                       site_name, origin_site,
+                                       online_at, updated_at, now,
                                        identity_changed=True)
                     self.conn.commit()
                     return int(other['id']), directory
@@ -107,29 +123,35 @@ class StateDB:
             cursor = self.conn.execute('''
               INSERT INTO j_albums(data_id,category,title,episode_count,ended,
                                    directory,site_name,origin_site,
+                                   online_at,updated_at,
                                    last_checked_at,last_changed_at)
-              VALUES(?,?,?,?,?,?,?,?,?,?)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
             ''', (data_id, category, title, episode_count, int(ended), directory,
-                  site_name, origin_site, now, now))
+                  site_name, origin_site, online_at, updated_at, now, now))
             self.conn.commit()
             return int(cursor.lastrowid), directory
 
     def _update_album(self, row: sqlite3.Row, data_id: int, category: str,
                       title: str, episode_count: int, ended: bool,
                       directory: str, site_name: str, origin_site: str,
+                      online_at: str, updated_at: str,
                       now: str, identity_changed: bool = False) -> None:
         changed = (identity_changed
                    or row['episode_count'] != episode_count
                    or bool(row['ended']) != bool(ended)
                    or row['title'] != title)
+        # Empty incoming times never erase values learned earlier (the HTML
+        # fallback and detail pages may not expose them).
         self.conn.execute('''
           UPDATE j_albums SET data_id=?, category=?, title=?, episode_count=?,
             ended=?, directory=?, site_name=?, origin_site=?,
+            online_at=?, updated_at=?,
             last_checked_at=?, last_changed_at=?
           WHERE id=?
         ''', (data_id, category, title, episode_count, int(ended), directory,
-              site_name, origin_site or row['origin_site'], now,
-              now if changed else row['last_changed_at'], row['id']))
+              site_name, origin_site or row['origin_site'],
+              online_at or row['online_at'], updated_at or row['updated_at'],
+              now, now if changed else row['last_changed_at'], row['id']))
 
     def set_subscribe(self, site_name: str, data_id: int, subscribe: bool) -> bool:
         """Update the local subscription flag; False when the album is unknown."""
@@ -227,9 +249,34 @@ class StateDB:
       ) e ON a.id = e.album_id
     '''
 
+    # Whitelisted sort keys for the WebUI album list.  Each value lists the
+    # columns compared in order.  ``auto`` prefers the source's update time
+    # and falls back to its release time; ``updated`` sorts by update time
+    # with release time as the tie-break.  Rows without a site time always
+    # sort last, in both directions.
+    _ALBUM_ORDERS = {
+        'auto': ("COALESCE(NULLIF(a.updated_at, ''), NULLIF(a.online_at, ''))",),
+        'updated': ("NULLIF(a.updated_at, '')", "NULLIF(a.online_at, '')"),
+        'online': ("NULLIF(a.online_at, '')",),
+    }
+
+    @classmethod
+    def _album_order(cls, order: str, descending: bool) -> str:
+        """Build a whitelisted ORDER BY clause for one sort direction."""
+        exprs = cls._ALBUM_ORDERS.get((order or 'auto').lower(),
+                                      cls._ALBUM_ORDERS['auto'])
+        direction = 'DESC' if descending else 'ASC'
+        # ``expr IS NULL`` is 0 for real values and 1 for missing ones, so
+        # albums without the site time stay at the bottom in both directions.
+        parts = [f'({expr} IS NULL) ASC' for expr in exprs]
+        parts += [f'{expr} {direction}' for expr in exprs]
+        parts.append(f'a.id {direction}')
+        return ', '.join(parts)
+
     @staticmethod
     def _album_where(category: str | None, status: str | None,
-                     search: str | None, origin: str | None) -> tuple[str, list]:
+                     search: str | None, origin: str | None,
+                     subscribe: bool | None = None) -> tuple[str, list]:
         """Shared WHERE clause for the WebUI album list and its count."""
         where = ['1=1']
         params: list = []
@@ -243,6 +290,10 @@ class StateDB:
             where.append("a.origin_site != ''")
         elif origin == 'non_original':
             where.append("a.origin_site = ''")
+        if subscribe is True:
+            where.append('a.subscribe = 1')
+        elif subscribe is False:
+            where.append('a.subscribe = 0')
         if status == 'done':
             where.append('a.ended = 1 AND COALESCE(e.done_count, 0) >= a.episode_count'
                          ' AND a.episode_count > 0')
@@ -256,12 +307,17 @@ class StateDB:
                    status: str | None = None,
                    search: str | None = None,
                    origin: str | None = None,
+                   subscribe: bool | None = None,
+                   order: str = 'auto',
+                   descending: bool = True,
                    limit: int | None = None,
                    offset: int = 0) -> list[dict]:
-        where, params = self._album_where(category, status, search, origin)
+        where, params = self._album_where(category, status, search, origin,
+                                          subscribe)
+        order_sql = self._album_order(order, descending)
         query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
                  'COALESCE(e.failed_count, 0) AS failed_count'
-                 + self._ALBUM_FROM + f' WHERE {where} ORDER BY a.last_checked_at DESC')
+                 + self._ALBUM_FROM + f' WHERE {where} ORDER BY {order_sql}')
         if limit is not None:
             query += ' LIMIT ? OFFSET ?'
             params += [int(limit), max(0, int(offset))]
@@ -271,8 +327,10 @@ class StateDB:
     def count_albums(self, category: str | None = None,
                      status: str | None = None,
                      search: str | None = None,
-                     origin: str | None = None) -> int:
-        where, params = self._album_where(category, status, search, origin)
+                     origin: str | None = None,
+                     subscribe: bool | None = None) -> int:
+        where, params = self._album_where(category, status, search, origin,
+                                          subscribe)
         query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
         with self._lock:
             return self.conn.execute(query, params).fetchone()['c']

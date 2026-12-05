@@ -12,15 +12,13 @@ ENV PYTHONUNBUFFERED=1 \
 # ffmpeg/ffprobe: HLS remux + media validation
 # openssl:        AES-128 HLS segment decryption
 # tzdata:         local time for logs and the daily schedule
-# git:            for manual use on mounted or cloned repositories
 RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ffmpeg \
         ca-certificates \
         openssl \
-        tzdata \
-        git; \
+        tzdata; \
     rm -rf /var/lib/apt/lists/*; \
     ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime; \
     echo "${TZ}" > /etc/timezone

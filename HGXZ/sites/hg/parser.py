@@ -2,9 +2,103 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from html import unescape
 
 from ...core import Album
+
+# Mirrors differ in how they name the album's release ("上线") and update
+# times.  Every known spelling is probed; the API item / detail history uses
+# the first one it carries.  ``created_at`` is the release-time fallback: it
+# is the only timestamp the original category API was known to return.
+_ONLINE_TIME_KEYS = (
+    'online_at', 'online_time', 'online_date',
+    'published_at', 'published_time', 'publish_at', 'publish_time',
+    'release_at', 'release_time', 'release_date',
+    'premiere_at', 'premiere_time', 'first_online_at',
+    'pub_time', 'pubdate', 'pub_date', 'created_at', 'created_time',
+    'create_at', 'create_time', 'add_time', 'addtime',
+    'new_at',  # platform field mirroring created_at for ranking freshness
+)
+_UPDATED_TIME_KEYS = (
+    'updated_at', 'updated_time', 'updated_date',
+    'update_at', 'update_time', 'update_date',
+    'last_ep_at',  # epoch of the newest episode; the platform's update time
+    'last_updated_at', 'last_update_at', 'last_update_time', 'last_update',
+    'last_episode_at', 'last_episode_time',
+    'modified_at', 'modified_time',
+)
+# The sites are Chinese and render their timestamp strings in Beijing time;
+# epoch fields (``last_ep_at``) are converted to the same zone so both sources
+# produce comparable, consistent values regardless of the host TZ.
+_SITE_TZ = timezone(timedelta(hours=8))
+
+# ``YYYY-MM-DD`` / ``YYYY/M/D`` / ``YYYY.M.D`` / ``YYYY年M月D日`` with an
+# optional time of day.  Sorting compares the normalized strings, so the
+# numeric components are zero-padded below.
+_TIME_VALUE_RE = re.compile(
+    r'(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?'
+    r'(?:[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?')
+_ONLINE_LABELS = ('上线时间', '上线日期', '首播时间', '发布时间', '上映时间')
+_UPDATED_LABELS = ('更新时间', '更新日期', '最后更新', '最近更新')
+
+
+def _epoch_time(value: float) -> str:
+    """Format a Unix timestamp (seconds or milliseconds) as site-local time."""
+    if value <= 0:
+        return ''
+    if value > 1e12:  # milliseconds
+        value /= 1000.0
+    if value > 4102444800:  # beyond year 2100: not a plausible timestamp
+        return ''
+    return datetime.fromtimestamp(value, _SITE_TZ).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _clean_time(value: object) -> str:
+    """Normalize a site timestamp to ``YYYY-MM-DD[ HH:MM[:SS]]``.
+
+    Unknown formats are dropped instead of being stored verbatim, so the
+    string ordering in SQLite stays chronological.
+    """
+    if value is None or isinstance(value, bool):
+        return ''
+    if isinstance(value, (int, float)):
+        return _epoch_time(float(value))
+    text = str(value).strip()
+    if not text:
+        return ''
+    if text.isdigit():
+        return _epoch_time(float(text))
+    match = _TIME_VALUE_RE.search(text)
+    if not match:
+        return ''
+    year, month, day, hour, minute, second = match.groups()
+    month_i, day_i = int(month), int(day)
+    if not 1 <= month_i <= 12 or not 1 <= day_i <= 31:
+        return ''
+    date = f'{int(year):04d}-{month_i:02d}-{day_i:02d}'
+    if hour is None:
+        return date
+    stamp = f'{date} {int(hour):02d}:{minute}'
+    return f'{stamp}:{second}' if second else stamp
+
+
+def _first_time(source: dict, keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = _clean_time(source.get(key))
+        if value:
+            return value
+    return ''
+
+
+def _label_time(source: str, labels: tuple[str, ...]) -> str:
+    """Read "上线时间：2025-01-01" style labels from the detail HTML."""
+    pattern = (r'(?:' + '|'.join(re.escape(label) for label in labels)
+               + r')\s*[：:]\s*'
+               + r'(20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?'
+                 r'(?:[ T]+\d{1,2}:\d{2}(?::\d{2})?)?)')
+    match = re.search(pattern, source, re.IGNORECASE)
+    return _clean_time(match.group(1)) if match else ''
 
 
 def _pager_has_next(source: str) -> bool | None:
@@ -132,7 +226,9 @@ def parse_list_item(item: dict, category: str, site_name: str, *,
         ended = ended.strip().lower() in ('1', 'true', 'yes')
     origin_site = site_name if is_origin else ''
     return Album(album_id, category, title, plot, year, tags,
-                 episode_count, bool(ended), cover, site_name, origin_site)
+                 episode_count, bool(ended), cover, site_name, origin_site,
+                 online_at=_first_time(item, _ONLINE_TIME_KEYS),
+                 updated_at=_first_time(item, _UPDATED_TIME_KEYS))
 
 
 def _meta(source: str, key: str, attr: str = 'name') -> str:
@@ -185,6 +281,13 @@ def parse_detail_html(album_id: int, category: str, source: str,
     year = int(year_match.group(1)) if year_match else 0
     # actual_category = str(history.get('cat') or category).strip()
     origin_site = site_name if is_origin else ''
+    online_at = (_first_time(history, _ONLINE_TIME_KEYS)
+                 or _clean_time(_meta(source, 'article:published_time', 'property'))
+                 or _label_time(source, _ONLINE_LABELS))
+    updated_at = (_first_time(history, _UPDATED_TIME_KEYS)
+                  or _clean_time(_meta(source, 'article:modified_time', 'property'))
+                  or _label_time(source, _UPDATED_LABELS))
     return Album(album_id, category, title or f'{site_name}-{album_id}', plot,
                  year, tags, episode_count, ended, cover,
-                 site_name, origin_site)
+                 site_name, origin_site,
+                 online_at=online_at, updated_at=updated_at)

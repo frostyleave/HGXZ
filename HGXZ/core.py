@@ -29,6 +29,12 @@ class Album:
     # Site that originally produced the show.  Empty when unknown; equal to
     # ``site_name`` when the detail page marks it as an original production.
     origin_site: str = ''
+    # Release time reported by the site ("上线时间"), normalized to
+    # ``YYYY-MM-DD[ HH:MM[:SS]]``.  Empty when the source does not expose it.
+    online_at: str = ''
+    # Last content update time reported by the site ("更新时间"), in the same
+    # normalized form.  Empty when the source does not expose it.
+    updated_at: str = ''
     # Local subscription state, loaded from the state DB after upsert.
     # Automatic syncs only download videos of subscribed albums; the site
     # itself has no notion of subscriptions.

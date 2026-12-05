@@ -99,6 +99,16 @@ def create_app() -> FastAPI:
     async def index():
         return FileResponse(STATIC_DIR / 'index.html')
 
+    @app.get('/album/{site_name}/{data_id}', response_class=HTMLResponse)
+    async def album_page(site_name: str, data_id: int):
+        """Serve the app shell for an album detail URL.
+
+        The SPA owns the rendering; this route only makes detail pages
+        linkable and refreshable, and gives the browser real URLs for its
+        back/forward history.
+        """
+        return FileResponse(STATIC_DIR / 'index.html')
+
     @app.get('/api/dashboard')
     async def dashboard():
         if not _state_db:
@@ -113,18 +123,27 @@ def create_app() -> FastAPI:
         status: str | None = Query(None),
         search: str | None = Query(None),
         origin: str | None = Query(None),
+        subscribe: bool | None = Query(None),
+        # auto | updated | online (whitelisted in StateDB); auto sorts by the
+        # site's update time when present, else by its release time.
+        order: str = Query('auto'),
+        # asc | desc (anything but asc means descending, the UI default).
+        direction: str = Query('desc'),
         page: int | None = Query(None, ge=1),
         page_size: int = Query(40, ge=1, le=200),
     ):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         filters = dict(category=category, status=status, search=search,
-                       origin=origin)
+                       origin=origin, subscribe=subscribe)
+        descending = (direction or 'desc').strip().lower() != 'asc'
         if page is None:
             # Unpaginated form kept for the dashboard aggregates.
-            return _state_db.all_albums(**filters)
+            return _state_db.all_albums(order=order, descending=descending,
+                                        **filters)
         total = _state_db.count_albums(**filters)
-        items = _state_db.all_albums(limit=page_size,
+        items = _state_db.all_albums(order=order, descending=descending,
+                                     limit=page_size,
                                      offset=(page - 1) * page_size, **filters)
         return {'items': items, 'total': total, 'page': page,
                 'page_size': page_size,

@@ -16,21 +16,41 @@
   --radius:12px;--radius-sm:8px;
   --shadow:0 1px 3px rgba(0,0,0,.4),0 8px 24px -12px rgba(0,0,0,.6);
 }
-html{-webkit-text-size-adjust:100%}
+/* Keep the vertical scrollbar gutter reserved so fixed elements (the floating
+   actions, whose position depends on the viewport width) do not shift when
+   switching between pages of different heights. */
+html{-webkit-text-size-adjust:100%;scrollbar-gutter:stable}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",Roboto,sans-serif;
   background:var(--bg);color:var(--text);line-height:1.6;min-height:100vh;font-size:15px}
 a{color:var(--accent);text-decoration:none}
 button{font-family:inherit}
 .container{max-width:1240px;margin:0 auto;padding:16px}
 
-/* ---------- Header ---------- */
-header{background:rgba(18,21,29,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);
-  padding:10px 0;position:sticky;top:0;z-index:100}
-header .container{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.brand{display:flex;align-items:center;gap:10px;min-width:0}
-.logo{font-size:1.25em;font-weight:700;color:var(--accent);white-space:nowrap}
-.logo small{color:var(--text3);font-weight:400;font-size:.62em;margin-left:6px}
-.header-actions{display:flex;gap:8px;flex-wrap:wrap}
+/* ---------- Floating actions ---------- */
+/* Sit just outside the centered container's right edge, in the page gutter.
+   The stack is left-anchored there so the label expands rightwards, away
+   from the content.  Narrow screens have no gutter to spare and fall back
+   to the viewport corner. */
+.fab-stack{position:fixed;right:16px;bottom:24px;z-index:150;
+  display:flex;flex-direction:column;gap:10px;align-items:flex-end}
+@media(min-width:1520px){
+  .fab-stack{left:calc(50% + 632px);right:auto;align-items:flex-start}
+}
+.fab{display:inline-flex;align-items:center;height:46px;padding:0 14px;border-radius:23px;
+  border:1px solid var(--border);background:var(--card);color:var(--text);cursor:pointer;
+  box-shadow:var(--shadow);font-size:.88em;font-weight:500;white-space:nowrap;
+  transition:background .15s,border-color .15s,opacity .15s}
+.fab:hover{background:var(--card2)}
+.fab .fab-icon{flex:none;line-height:1}
+.fab .fab-label{max-width:0;opacity:0;overflow:hidden;
+  transition:max-width .18s ease,opacity .18s ease,margin-left .18s ease}
+/* Disabled buttons still reveal their label on hover, so the user can read
+   what the unavailable action does. */
+.fab:hover .fab-label,
+.fab:focus-visible .fab-label{max-width:120px;opacity:1;margin-left:9px}
+.fab-primary{background:var(--accent);border-color:transparent;color:#1a1200;font-weight:600}
+.fab-primary:hover{background:#d97706}
+.fab:disabled{opacity:.45;cursor:not-allowed}
 
 /* ---------- Buttons ---------- */
 .btn{padding:8px 14px;border:1px solid transparent;border-radius:var(--radius-sm);cursor:pointer;
@@ -47,7 +67,7 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .btn-sm{padding:5px 10px;font-size:.78em}
 
 /* ---------- Tabs ---------- */
-.tabs{display:flex;gap:2px;margin:18px 0 16px;border-bottom:1px solid var(--border);overflow-x:auto;
+.tabs{display:flex;gap:2px;margin:0 0 16px;border-bottom:1px solid var(--border);overflow-x:auto;
   scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{padding:10px 18px;cursor:pointer;color:var(--text2);border-bottom:2px solid transparent;
@@ -107,22 +127,9 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   font-size:.8em;opacity:.55;pointer-events:none}
 .filters .spacer{flex:1 1 auto}
 
-/* ---------- Album list ---------- */
-.album-list{display:grid;gap:10px}
-.album-item{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:14px;align-items:center;
-  background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
-  padding:12px 16px;cursor:pointer;transition:border-color .15s,background .15s}
-.album-item:hover{border-color:var(--accent-dim);background:var(--card2)}
-.cover{width:56px;height:76px;border-radius:6px;background:var(--card2);border:1px solid var(--border);
-  object-fit:cover;flex:none;display:block}
-.cover.ph{display:flex;align-items:center;justify-content:center;font-size:1.3em;color:var(--text3)}
-.album-main{min-width:0}
-.album-title{font-weight:600;font-size:.95em;overflow-wrap:anywhere;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+/* ---------- Shared album metadata / progress ---------- */
 .album-meta{display:flex;gap:10px;font-size:.76em;color:var(--text2);margin-top:5px;flex-wrap:wrap;
   align-items:center}
-.album-right{text-align:right;white-space:nowrap;min-width:96px}
-.album-pct{font-size:.92em;font-weight:700;font-variant-numeric:tabular-nums}
 .progress{width:100%;height:6px;background:#0a0c11;border-radius:3px;overflow:hidden;margin-top:6px;
   display:flex}
 .progress .ok{height:100%;background:var(--green);transition:width .3s}
@@ -146,24 +153,16 @@ header .container{display:flex;align-items:center;justify-content:space-between;
   font-size:.68em;font-weight:700;background:rgba(10,12,17,.72);backdrop-filter:blur(6px)}
 .poster-status.done{color:#4ade80}
 .poster-status.ongoing{color:#fbbf24}
-.poster-status.failed{color:#fca5a5}
-.poster-status.idle{color:var(--text2)}
 .sub-btn{position:absolute;right:8px;top:8px;width:30px;height:30px;border-radius:50%;
   border:1px solid rgba(255,255,255,.28);background:rgba(10,12,17,.66);color:#fbbf24;
   cursor:pointer;font-size:1em;line-height:1;display:flex;align-items:center;justify-content:center;
   backdrop-filter:blur(6px);transition:background .15s,color .15s}
 .sub-btn:hover{background:rgba(245,158,11,.25)}
 .sub-btn.on{background:var(--accent);color:#1a1200;border-color:transparent}
-.poster-progress{position:absolute;left:0;right:0;bottom:0;height:4px;display:flex;
-  background:rgba(0,0,0,.55)}
-.poster-progress .ok{height:100%;background:var(--green)}
-.poster-progress .bad{height:100%;background:var(--red)}
 .poster-body{padding:10px 12px 12px;min-width:0}
 .poster-title{font-size:.85em;font-weight:600;line-height:1.35;overflow-wrap:anywhere;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
   min-height:2.7em}
-.poster-meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;
-  font-size:.72em;color:var(--text2)}
 .pager{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;
   margin:22px 0 6px}
 .pager .page-info{font-size:.82em;color:var(--text2);min-width:96px;text-align:center}
@@ -195,30 +194,9 @@ header .container{display:flex;align-items:center;justify-content:space-between;
 .kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 14px;font-size:.8em;margin-top:12px}
 .kv dt{color:var(--text3);white-space:nowrap}
 .kv dd{color:var(--text2);overflow-wrap:anywhere}
-/* ---------- Detail modal ---------- */
-body.modal-open{overflow:hidden}
-.modal{position:fixed;inset:0;z-index:200;display:none}
-.modal.open{display:flex;align-items:center;justify-content:center;padding:24px}
-.modal-backdrop{position:absolute;inset:0;background:rgba(5,6,10,.72);
-  backdrop-filter:blur(3px);animation:fade .15s ease}
-.modal-panel{position:relative;width:min(780px,100%);max-height:calc(100vh - 48px);
-  max-height:calc(100dvh - 48px);
-  display:flex;flex-direction:column;overflow:hidden;background:var(--bg2);
-  border:1px solid var(--border);border-radius:var(--radius);
-  box-shadow:0 24px 60px -12px rgba(0,0,0,.75);animation:pop .18s ease}
-/* The panel stays fixed while only the content scrolls, so the close button
-   does not disappear on long episode lists. */
-.modal-panel #album-detail{flex:1 1 auto;min-height:0;overflow-y:auto;
-  overscroll-behavior:contain;padding:24px}
-.modal-panel .detail-head{padding-right:30px}
-.modal-close{position:absolute;right:12px;top:12px;width:32px;height:32px;border-radius:50%;
-  border:1px solid var(--border);background:var(--card);color:var(--text2);font-size:1.2em;
-  line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:1;
-  transition:background .15s,color .15s}
-.modal-close:hover{background:var(--card2);color:var(--text)}
-@keyframes fade{from{opacity:0}to{opacity:1}}
-@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
-
+/* ---------- Detail page ---------- */
+.ep-scroll{height:min(60vh,520px);overflow-y:auto;overscroll-behavior:contain;
+  padding-right:6px}
 .ep-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-top:6px}
 .ep{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;
   background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);
@@ -257,7 +235,6 @@ body.modal-open{overflow:hidden}
   transition:transform .25s,opacity .25s;max-width:calc(100vw - 32px);text-align:center}
 .toast.show{transform:translateX(-50%) translateY(0);opacity:1}
 .toast.err{border-color:#5c2222;background:#2a1616}
-.hint{font-size:.74em;color:var(--text3);margin-top:8px;line-height:1.7}
 
 /* ---------- Responsive grid ---------- */
 @media(max-width:1100px){
@@ -274,37 +251,21 @@ body.modal-open{overflow:hidden}
   .stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
   .stat{padding:13px 14px}
   .stat .value{font-size:1.4em}
-  .album-item{grid-template-columns:44px minmax(0,1fr);gap:12px}
-  .album-item .album-right{grid-column:1/-1;text-align:left;min-width:0}
-  .cover{width:44px;height:60px}
   .poster-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .detail-head{grid-template-columns:80px minmax(0,1fr);gap:14px}
   .detail-cover{width:80px}
-  .modal.open{padding:10px}
-  .modal-panel{max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px)}
-  .modal-panel #album-detail{padding:16px}
+  .ep-scroll{height:min(55vh,440px)}
   .ep-grid{grid-template-columns:1fr}
   .filters .search-wrap{flex:1 1 100%}
   .filters .select{flex:1 1 calc(50% - 4px)}
-  .header-actions .btn{flex:1 1 auto;justify-content:center}
+  .fab-stack{right:12px;bottom:20px;gap:8px}
+  .fab{height:42px;padding:0 12px}
   .log-box{font-size:.72em}
   .log-line .ts{display:none}
 }
 </style>
 </head>
 <body>
-
-<header>
-  <div class="container">
-    <div class="brand">
-      <div class="logo">🍊 HGXZ<small>黄果下载</small></div>
-    </div>
-    <div class="header-actions">
-      <button class="btn btn-ghost" id="btn-scan">📂 扫描已有</button>
-      <button class="btn btn-primary" id="btn-sync">🔄 立即同步</button>
-    </div>
-  </div>
-</header>
 
 <div class="container">
   <div class="tabs">
@@ -353,13 +314,30 @@ body.modal-open{overflow:hidden}
           <option value="original">原创</option>
           <option value="non_original">非原创</option>
         </select>
+        <select class="select" id="filter-subscribe">
+          <option value="">全部订阅状态</option>
+          <option value="true">已订阅</option>
+          <option value="false">未订阅</option>
+        </select>
+        <select class="select" id="filter-sort">
+          <option value="updated">按更新时间</option>
+          <option value="online">按上线时间</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" id="btn-sort-dir" type="button"
+                title="切换排序方向" aria-label="切换排序方向">
+          <span id="sort-dir-label">↓ 倒序</span>
+        </button>
         <span class="spacer"></span>
         <button class="btn btn-danger btn-sm" id="btn-retry-all">🔁 重试全部失败</button>
       </div>
-      <div class="sync-meta" id="album-count" style="margin-bottom:10px"></div>
     </div>
     <div id="album-list" class="poster-grid"></div>
     <div id="album-pager" class="pager"></div>
+  </div>
+
+  <!-- ================= Album detail ================= -->
+  <div class="page" id="page-detail">
+    <div id="album-detail"></div>
   </div>
 
   <!-- ================= Logs ================= -->
@@ -381,48 +359,43 @@ body.modal-open{overflow:hidden}
       <button class="btn btn-ghost btn-sm" id="btn-clear-log">清屏</button>
     </div>
     <div class="log-box" id="log-box"></div>
-    <div class="hint">实时日志经 WebSocket 推送，最多保留最近 2000 条；切换页面不会中断后台同步。</div>
   </div>
 
   <!-- ================= Settings ================= -->
   <div class="page" id="page-settings">
     <div class="card">
-      <div class="card-head"><div class="card-title">⚙️ 运行参数（只读）</div></div>
+      <div class="card-head"><div class="card-title">⚙️ 运行参数</div></div>
       <div class="card-body"><dl class="kv" id="settings-kv"><dt>加载中…</dt></dl></div>
     </div>
-    <div class="hint">
-      以上参数来自容器内 <code>/config/config.json</code> 与环境变量。修改后需重启容器生效。<br>
-      主站与视频 CDN 需经代理访问时，请在容器环境变量中设置 <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code>。
-    </div>
   </div>
+</div>
+
+<div class="fab-stack">
+  <button class="fab" id="btn-scan" type="button" title="扫描已有">
+    <span class="fab-icon">📂</span><span class="fab-label">扫描已有</span>
+  </button>
+  <button class="fab fab-primary" id="btn-sync" type="button" title="立即同步">
+    <span class="fab-icon">🔄</span><span class="fab-label">立即同步</span>
+  </button>
 </div>
 
 <div class="toast" id="toast"></div>
-
-<!-- Detail popup: opened by any album card -->
-<div class="modal" id="album-modal" aria-hidden="true">
-  <div class="modal-backdrop" onclick="closeDetail(true)"></div>
-  <div class="modal-panel" role="dialog" aria-modal="true" aria-label="专辑详情">
-    <button class="modal-close" type="button" onclick="closeDetail(true)" aria-label="关闭详情">×</button>
-    <div id="album-detail"></div>
-  </div>
-</div>
 
 <script>
 'use strict';
 const API = '';
 let ws = null, currentAlbum = null, debounceTimer = null;
-// Detail popup state: detailSeq discards responses from an album that is no
-// longer open; lastDetailFocus restores keyboard focus on close; detailDirty
-// marks state changed inside the popup that needs a list refresh afterwards.
-let detailSeq = 0, lastDetailFocus = null, detailDirty = false;
+// detailSeq discards responses for an album that is no longer open.  Album
+// details are routed pages (/album/<site>/<id>) so browser back/forward moves
+// between the list and the detail naturally.
+let detailSeq = 0;
 
 // Album identity is (site_name, data_id): sites use independent ID spaces, so
 // a bare numeric ID is ambiguous in the API routes.
 function albumPath(a){
   return '/api/albums/' + encodeURIComponent(a.site_name) + '/' + a.data_id;
 }
-let allLogs = [], albumCache = [], albumPage = 1;
+let allLogs = [], albumCache = [], albumPage = 1, sortDesc = true;
 const ALBUM_PAGE_SIZE = 40;
 
 /* ---------------- helpers ---------------- */
@@ -460,6 +433,11 @@ function fmtTime(s){
   if (!s) return '-';
   return String(s).slice(0, 19).replace('T', ' ');
 }
+/* Site timestamps are normalized by the parser to "YYYY-MM-DD[ HH:MM[:SS]]". */
+function fmtSiteTime(s){
+  if (!s) return '';
+  return String(s).slice(0, 16).replace('T', ' ');
+}
 function relTime(s){
   if (!s) return '从未';
   const t = Date.parse(s.endsWith('Z') || s.includes('+') ? s : s + 'Z');
@@ -470,53 +448,65 @@ function relTime(s){
   if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
   return Math.floor(d / 86400) + ' 天前';
 }
-/* Percentages are clamped: a show that grew on the site can report more
-   finished episodes than the last known episode_count. */
-function pctOf(part, whole){
-  if (!whole || whole <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round(part / whole * 100)));
+/* ---------------- tabs / routing ---------------- */
+function currentTabName(){
+  const tab = document.querySelector('.tab.active');
+  return tab ? tab.dataset.page : 'dashboard';
 }
 
-/* ---------------- tabs ---------------- */
+function albumPagePath(site, id){
+  return '/album/' + encodeURIComponent(site) + '/' + id;
+}
+
+function albumRouteFromLocation(){
+  const match = location.pathname.match(/^\/album\/([^/]+)\/(\d+)\/?$/);
+  return match ? {site: decodeURIComponent(match[1]), id: match[2]} : null;
+}
+
+async function switchTab(page, opts = {}){
+  if (currentAlbum !== null) {
+    closeDetailView();
+    // Leaving the detail through the tabs is a real navigation; this keeps
+    // browser back/forward entries meaningful.
+    if (!opts.fromHistory) history.pushState({tab: page}, '', '/');
+  }
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  const tab = document.querySelector(`.tab[data-page="${page}"]`);
+  if (tab) tab.classList.add('active');
+  const target = document.getElementById('page-' + page);
+  if (target) target.classList.add('active');
+  let loading = null;
+  if (page === 'albums') loading = loadAlbums();
+  if (page === 'logs') { connectWS(); renderLogs(); }
+  if (page === 'dashboard') loading = loadDashboard();
+  if (page === 'settings') loading = loadSettings();
+  if (loading) await loading;
+  if (typeof opts.scrollY === 'number') window.scrollTo({top: opts.scrollY});
+}
+
 document.querySelectorAll('.tab').forEach(tab => {
-  tab.addEventListener('click', () => {
-    if (currentAlbum !== null) closeDetail(false, false);
-    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-    document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-    tab.classList.add('active');
-    const page = tab.dataset.page;
-    document.getElementById('page-' + page).classList.add('active');
-    if (page === 'albums') loadAlbums();
-    if (page === 'logs') { connectWS(); renderLogs(); }
-    if (page === 'dashboard') loadDashboard();
-    if (page === 'settings') loadSettings();
-  });
+  tab.addEventListener('click', () => switchTab(tab.dataset.page));
 });
 
 /* ---------------- dashboard ---------------- */
 async function loadDashboard(){
   try {
     const d = await api('/api/dashboard');
-    // Databases created before size tracking report 0 bytes even though
-    // files exist; point the user at the scan that backfills them.
-    const sizeHint = (!d.downloaded_bytes && d.done_episodes)
-      ? '<span style="color:#fbbf24">点「扫描已有」补全</span>'
-      : fmtBytes(d.downloaded_bytes);
     document.getElementById('stats').innerHTML = `
       <div class="stat blue"><div class="value">${d.albums || 0}</div><div class="label">专辑总数</div>
         <div class="sub">共 ${d.total_episodes || 0} 集</div></div>
       <div class="stat green"><div class="value">${d.done_episodes || 0}</div><div class="label">已下载</div>
-        <div class="sub">${sizeHint}</div></div>
+        <div class="sub">${fmtBytes(d.downloaded_bytes)}</div></div>
       <div class="stat amber"><div class="value">${d.complete_albums || 0}</div><div class="label">完整专辑</div>
         <div class="sub">已完结 ${d.ended_albums || 0} 部</div></div>
-      <div class="stat purple"><div class="value">${d.subscribed_albums || 0}</div><div class="label">已订阅</div>
-        <div class="sub">自动任务只下载这些</div></div>
+      <div class="stat purple"><div class="value">${d.subscribed_albums || 0}</div><div class="label">已订阅</div></div>
       <div class="stat red${d.failed_episodes ? ' clickable' : ''}"${
         d.failed_episodes
           ? ' role="button" tabindex="0" onclick="retryFailedDownload(this)"' +
             ' onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();retryFailedDownload(this)}"'
           : ''}><div class="value">${d.failed_episodes || 0}</div><div class="label">失败集数</div>
-        <div class="sub">${d.failed_episodes ? '点击立即重新下载' : '状态良好'}</div></div>
+        ${d.failed_episodes ? '<div class="sub">点击重试</div>' : ''}</div>
     `;
     updateSync(d.sync);
     const sel = document.getElementById('filter-category');
@@ -540,14 +530,12 @@ async function loadCategoryStats(categories){
       const total = g.rows.reduce((s, a) => s + (a.episode_count || 0), 0);
       const done = g.rows.reduce((s, a) => s + (a.done_count || 0), 0);
       const failed = g.rows.reduce((s, a) => s + (a.failed_count || 0), 0);
-      const pct = pctOf(done, total);
-      const badPct = pctOf(failed, total);
       const doneW = total ? Math.min(100, done / total * 100) : 0;
       const badW = total ? Math.min(100 - doneW, failed / total * 100) : 0;
       return `<div style="margin-bottom:16px">
         <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:.85em">
           <span style="font-weight:600">${esc(g.name)}</span>
-          <span class="sync-meta">${g.rows.length} 部 · ${done}/${total} 集 · ${pct}%${
+          <span class="sync-meta">${g.rows.length} 部 · ${done}/${total} 集${
             failed ? ` · <span style="color:#fca5a5">失败 ${failed}</span>` : ''}</span>
         </div>
         <div class="progress" style="margin-top:8px;height:8px">
@@ -567,17 +555,11 @@ async function loadRecent(){
                      .sort((a, b) => String(b.last_checked_at || '').localeCompare(String(a.last_checked_at || '')))
                      .slice(0, 8);
     if (!done.length) { box.innerHTML = '<div class="empty"><span class="big">📺</span>还没有完整下载的专辑</div>'; return; }
-    // Same poster wall as the albums page; cards must jump to the albums tab
-    // before opening the detail view.
+    // Same poster wall as the albums page; cards open the detail page and the
+    // dashboard is restored on "back".
     box.innerHTML = '<div class="poster-grid">'
-      + done.map(a => posterCard(a, 'jumpToAlbum(this)')).join('') + '</div>';
+      + done.map(a => posterCard(a)).join('') + '</div>';
   } catch(e) { box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
-}
-
-function jumpToAlbum(el){
-  // The popup is independent of the active tab, so open it directly and leave
-  // the dashboard beneath it untouched.
-  showDetail(el);
 }
 
 function updateSync(sync){
@@ -600,25 +582,20 @@ document.getElementById('filter-search').addEventListener('input', () => {
 document.getElementById('filter-category').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-status').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-origin').addEventListener('change', () => loadAlbums(1));
+document.getElementById('filter-subscribe').addEventListener('change', () => loadAlbums(1));
+document.getElementById('filter-sort').addEventListener('change', () => loadAlbums(1));
+document.getElementById('btn-sort-dir').addEventListener('click', () => {
+  sortDesc = !sortDesc;
+  document.getElementById('sort-dir-label').textContent = sortDesc ? '↓ 倒序' : '↑ 正序';
+  loadAlbums(1);
+});
 
 function posterCard(a, onClickExpr){
   // The dashboard reuses this card, so callers can override the click handler.
   const click = onClickExpr || 'showDetail(this)';
   const total = a.episode_count || 0;
-  const done = a.done_count || 0;
-  const failed = a.failed_count || 0;
-  const shown = total || (done + failed);
-  const doneW = shown ? Math.min(100, done / shown * 100) : 0;
-  const badW = shown ? Math.min(100 - doneW, failed / shown * 100) : 0;
-  const complete = total > 0 && done >= total;
   const subbed = !!a.subscribe;
-  // Automatic syncs only download subscribed albums, so an incomplete album
-  // is not "downloading" unless the user subscribed it.
-  let cls = 'idle', label = '未订阅';
-  if (failed > 0) { cls = 'failed'; label = '有失败'; }
-  else if (complete) { cls = 'done'; label = a.ended ? '已完成' : '已下全'; }
-  else if (subbed) { cls = 'ongoing'; label = '待下载'; }
-  else if (done > 0) { label = '部分下载'; }
+  const ended = !!a.ended;
   return `
     <div class="poster-card" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}"
          tabindex="0" onclick="${click}" title="${esc(a.title)}"
@@ -629,28 +606,23 @@ function posterCard(a, onClickExpr){
         ${a.origin_site ? '<span class="poster-badge origin">原创</span>' : ''}
         <button class="sub-btn ${subbed ? 'on' : ''}"
                 data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${subbed ? 1 : 0}"
-                title="${subbed ? '取消订阅' : '订阅（自动任务只下载已订阅专辑）'}"
+                title="${subbed ? '取消订阅' : '订阅'}"
                 onclick="event.stopPropagation();toggleSubscribe(this)">${subbed ? '★' : '☆'}</button>
-        <span class="poster-status ${cls}">${label}</span>
-        <div class="poster-progress">
-          <div class="ok" style="width:${doneW}%"></div>
-          <div class="bad" style="width:${badW}%"></div>
-        </div>
+        <span class="poster-status ${ended ? 'done' : 'ongoing'}">${
+          ended ? '已完结' : '连载中'}(${total})</span>
       </div>
       <div class="poster-body">
         <div class="poster-title">${esc(a.title)}</div>
-        <div class="poster-meta">
-          <span>${esc(a.category)}</span>
-          <span>${done}/${total || shown} 集</span>
-        </div>
       </div>
     </div>`;
 }
 
 function renderPager(data){
   const box = document.getElementById('album-pager');
+  const total = data.total || 0;
   const pages = data.pages || 1, page = data.page || 1;
-  if (pages <= 1) { box.innerHTML = ''; return; }
+  if (!total) { box.innerHTML = ''; return; }
+  if (pages <= 1) { box.innerHTML = `<span class="page-info">共 ${total} 部</span>`; return; }
   const win = 2;
   const nums = [];
   for (let p = Math.max(1, page - win); p <= Math.min(pages, page + win); p++) nums.push(p);
@@ -665,7 +637,7 @@ function renderPager(data){
     (nums[nums.length - 1] < pages ? '<button disabled>…</button>' : '') +
     btn(page + 1, '›', page === pages) +
     btn(pages, '»', page === pages) +
-    `<span class="page-info">第 ${page} / ${pages} 页</span>`;
+    `<span class="page-info">共 ${total} 部 · 第 ${page} / ${pages} 页</span>`;
 }
 
 async function loadAlbums(page){
@@ -675,10 +647,15 @@ async function loadAlbums(page){
   const cat = document.getElementById('filter-category').value;
   const status = document.getElementById('filter-status').value;
   const origin = document.getElementById('filter-origin').value;
+  const subscribe = document.getElementById('filter-subscribe').value;
+  const order = document.getElementById('filter-sort').value;
   const search = document.getElementById('filter-search').value.trim();
   if (cat) params.set('category', cat);
   if (status) params.set('status', status);
   if (origin) params.set('origin', origin);
+  if (subscribe) params.set('subscribe', subscribe);
+  if (order) params.set('order', order);
+  params.set('direction', sortDesc ? 'desc' : 'asc');
   if (search) params.set('search', search);
   params.set('page', page);
   params.set('page_size', ALBUM_PAGE_SIZE);
@@ -688,8 +665,6 @@ async function loadAlbums(page){
     const data = await api('/api/albums?' + params.toString());
     albumPage = data.page || page;
     albumCache = data.items || [];
-    document.getElementById('album-count').textContent =
-      `共 ${data.total || 0} 部专辑 · 第 ${albumPage}/${data.pages || 1} 页 · 自动任务仅下载已订阅（★）专辑`;
     renderPager(data);
     if (!albumCache.length) {
       list.innerHTML = '<div class="empty"><span class="big">🔍</span>没有符合条件的专辑</div>';
@@ -708,14 +683,13 @@ async function toggleSubscribe(el, refreshDetail){
   try {
     const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/subscribe?subscribe=${next ? 'true' : 'false'}`,
                         {method: 'POST'});
-    toast(r.subscribe ? '已订阅，自动任务会下载该专辑' : '已取消订阅，自动任务将跳过该专辑');
-    // Re-open the popup only if it is still showing this album: the user may
-    // have closed it (or switched tabs) while the POST was in flight.
+    toast(r.subscribe ? '已订阅' : '已取消订阅');
+    // Refresh the detail page only if it still shows this album: the user may
+    // have gone back (or switched tabs) while the POST was in flight.
     const stillOpen = refreshDetail && currentAlbum &&
       currentAlbum.site === site && String(currentAlbum.id) === String(id);
     if (stillOpen) {
-      detailDirty = true;
-      showDetail({dataset: {site, id}});
+      loadDetail(site, id);
     } else if (document.getElementById('page-dashboard').classList.contains('active')) {
       loadDashboard();
     } else if (document.getElementById('page-albums').classList.contains('active')) {
@@ -724,33 +698,63 @@ async function toggleSubscribe(el, refreshDetail){
   } catch(e) { toast('操作失败：' + e.message, true); }
 }
 
-async function showDetail(el){
+function showPage(pageId){
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.getElementById(pageId).classList.add('active');
+}
+
+function showDetail(el){
   const site = el.dataset.site, albumId = el.dataset.id;
-  const req = ++detailSeq;
-  currentAlbum = {site, id: albumId};
-  const modal = document.getElementById('album-modal');
-  const box = document.getElementById('album-detail');
-  const wasOpen = modal.classList.contains('open');
-  if (!wasOpen) {
-    lastDetailFocus = document.activeElement;
-    detailDirty = false;
+  if (currentAlbum === null) {
+    // Save the tab and scroll position on the entry we are leaving, so the
+    // browser can restore them when the user goes back.
+    history.replaceState({tab: currentTabName(), scrollY: window.scrollY},
+                         '', location.href);
+    history.pushState({detail: true}, '', albumPagePath(site, albumId));
   }
-  modal.classList.add('open');
-  modal.setAttribute('aria-hidden', 'false');
-  document.body.classList.add('modal-open');
+  openDetail(site, albumId);
+}
+
+function openDetail(site, albumId){
+  currentAlbum = {site, id: albumId};
+  showPage('page-detail');
+  window.scrollTo({top: 0});
+  loadDetail(site, albumId);
+}
+
+function closeDetailView(){
+  ++detailSeq;  // discard any response still in flight
+  currentAlbum = null;
+  document.title = 'HGXZ - 黄果下载';
+  document.getElementById('page-detail').classList.remove('active');
+  document.getElementById('album-detail').innerHTML = '';
+}
+
+window.addEventListener('popstate', () => {
+  const route = albumRouteFromLocation();
+  if (route) {
+    openDetail(route.site, route.id);
+    return;
+  }
+  closeDetailView();
+  const state = history.state || {};
+  switchTab(state.tab || 'dashboard',
+            {fromHistory: true, scrollY: state.scrollY});
+});
+
+async function loadDetail(site, albumId){
+  const req = ++detailSeq;
+  const box = document.getElementById('album-detail');
   box.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
-  // Only move focus when opening; refreshing the same popup must not steal it.
-  if (!wasOpen) modal.querySelector('.modal-close').focus({preventScroll: true});
 
   try {
     const a = await api('/api/albums/' + encodeURIComponent(site) + '/' + albumId);
-    if (req !== detailSeq) return;  // a newer album was opened meanwhile
+    if (req !== detailSeq) return;  // the page was left or another album opened
+    document.title = `${a.title} - HGXZ`;
     const episodes = a.episodes || [];
     const total = Math.max(a.episode_count || 0, episodes.length);
     const done = a.done_count || 0;
     const failed = a.failed_count || 0;
-    const missing = Math.max(0, total - done - failed);
-    const pct = pctOf(done, total);
     const doneW = total ? Math.min(100, done / total * 100) : 0;
     const badW = total ? Math.min(100 - doneW, failed / total * 100) : 0;
     const epMap = {};
@@ -785,7 +789,7 @@ async function showDetail(el){
                 <span class="tag tag-mute">${esc(a.category)}</span>
                 <span class="tag ${a.origin_site ? 'tag-origin' : 'tag-mute'}">${a.origin_site ? '原创' : '非原创'}</span>
                 <span class="tag ${a.ended ? 'tag-purple' : 'tag-info'}">${a.ended ? '已完结' : '连载中'}</span>
-                <span class="tag ${failed ? 'tag-failed' : 'tag-done'}">${done}/${total} 集 · ${pct}%</span>
+                <span class="tag ${failed ? 'tag-failed' : 'tag-done'}">${done}/${total} 集</span>
               </div>
               <div class="progress" style="margin-top:12px;height:8px">
                 <div class="ok" style="width:${total ? done / total * 100 : 0}%"></div>
@@ -793,10 +797,10 @@ async function showDetail(el){
               </div>
               <dl class="kv">
                 <dt>站点 / ID</dt><dd>${esc(a.site_name)}-${a.data_id}</dd>
-                <dt>原创来源</dt><dd>${a.origin_site ? esc(a.origin_site) : '非原创'}</dd>
+                <dt>上线时间</dt><dd>${a.online_at ? esc(fmtSiteTime(a.online_at)) : '-'}</dd>
+                ${a.updated_at ? `<dt>更新时间</dt><dd>${esc(fmtSiteTime(a.updated_at))}</dd>` : ''}
                 <dt>已下载容量</dt><dd>${fmtBytes(a.downloaded_bytes)}</dd>
                 <dt>最近下载</dt><dd>${esc(fmtTime(a.last_done_at))}</dd>
-                <dt>待下载 / 失败</dt><dd>${missing} 集 / ${failed} 集</dd>
                 <dt>存储路径</dt><dd>${esc(a.directory || '-')}</dd>
               </dl>
               <div class="detail-actions">
@@ -808,8 +812,8 @@ async function showDetail(el){
           </div>
         </div>
       </div>
-      <div class="section-title">剧集明细（${total} 集）</div>
-      <div class="card"><div class="card-body"><div class="ep-grid">${epHtml}</div></div></div>
+      <div class="section-title">剧集明细</div>
+      <div class="card"><div class="card-body"><div class="ep-scroll"><div class="ep-grid">${epHtml}</div></div></div></div>
     `;
   } catch(e) {
     if (req !== detailSeq) return;
@@ -817,54 +821,9 @@ async function showDetail(el){
   }
 }
 
-function closeDetail(refresh, restoreFocus){
-  ++detailSeq;  // discard any response still in flight
-  currentAlbum = null;
-  const changed = detailDirty;
-  detailDirty = false;
-  const modal = document.getElementById('album-modal');
-  modal.classList.remove('open');
-  modal.setAttribute('aria-hidden', 'true');
-  document.body.classList.remove('modal-open');
-  document.getElementById('album-detail').innerHTML = '';
-  if (restoreFocus !== false && lastDetailFocus && lastDetailFocus.isConnected) {
-    lastDetailFocus.focus({preventScroll: true});
-  }
-  lastDetailFocus = null;
-  // Refresh the page beneath only when something changed inside the popup, so
-  // a plain view/close keeps focus on the card that opened it.
-  if (refresh && changed) {
-    if (document.getElementById('page-dashboard').classList.contains('active')) loadDashboard();
-    else if (document.getElementById('page-albums').classList.contains('active')) loadAlbums();
-  }
-}
-
-document.addEventListener('keydown', e => {
-  if (currentAlbum === null) return;
-  if (e.key === 'Escape') { closeDetail(true); return; }
-  if (e.key !== 'Tab') return;
-  // Keep Tab inside the dialog while it is open.
-  const panel = document.querySelector('.modal-panel');
-  const items = Array.from(panel.querySelectorAll(
-    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-  )).filter(el => !el.disabled && el.offsetParent !== null);
-  if (!items.length) return;
-  const first = items[0], last = items[items.length - 1];
-  if (!panel.contains(document.activeElement)) {
-    e.preventDefault();
-    first.focus();
-  } else if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault();
-    last.focus();
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault();
-    first.focus();
-  }
-});
-
 /* ---------------- actions ---------------- */
 document.getElementById('btn-sync').addEventListener('click', async () => {
-  if (!confirm('确定立即开始全量同步？将遍历所有分类，并下载已订阅专辑的新增剧集。')) return;
+  if (!confirm('立即开始全量同步并下载已订阅专辑的新增剧集？')) return;
   try {
     const r = await api('/api/sync', {method: 'POST'});
     toast('同步已开始' + (r.album_id ? '（专辑 ' + r.album_id + '）' : ''));
@@ -872,7 +831,7 @@ document.getElementById('btn-sync').addEventListener('click', async () => {
   } catch(e) { toast('启动失败：' + e.message, true); }
 });
 document.getElementById('btn-scan').addEventListener('click', async () => {
-  if (!confirm('扫描媒体目录，将已有视频注册进状态库（不会重复下载）？')) return;
+  if (!confirm('扫描媒体目录，将已有视频注册进状态库？')) return;
   try {
     await api('/api/scan-existing', {method: 'POST'});
     toast('扫描已开始，可在日志页查看进度');
@@ -880,7 +839,7 @@ document.getElementById('btn-scan').addEventListener('click', async () => {
   } catch(e) { toast('启动失败：' + e.message, true); }
 });
 document.getElementById('btn-retry-all').addEventListener('click', async () => {
-  if (!confirm('立即重新下载所有失败剧集？无需等待下次同步。')) return;
+  if (!confirm('立即重新下载所有失败剧集？')) return;
   try {
     const r = await api('/api/retry-failed?download=true', {method: 'POST'});
     showRetryResult(r);
@@ -902,12 +861,12 @@ async function retryAlbum(el){
     const r = await api('/api/retry-failed?site=' + encodeURIComponent(site) + '&album_id=' + id,
                         {method: 'POST'});
     toast('已重置 ' + r.reset + ' 条失败记录');
-    // Do not resurrect a popup the user closed while the request was in flight.
+    // Do not resurrect a detail page the user left while the request was in
+    // flight; otherwise refresh the page that is visible now.
     const stillOpen = currentAlbum && currentAlbum.site === site &&
       String(currentAlbum.id) === String(id);
     if (stillOpen) {
-      detailDirty = true;
-      showDetail(el);
+      loadDetail(site, id);
     } else if (document.getElementById('page-dashboard').classList.contains('active')) {
       loadDashboard();
     } else if (document.getElementById('page-albums').classList.contains('active')) {
@@ -925,7 +884,7 @@ function showRetryResult(r){
 }
 async function retryFailedDownload(el){
   if (el && el.dataset.busy === '1') return;
-  if (!confirm('立即重新下载所有失败专辑的失败剧集？\n同步进行中时无法开始重试。')) return;
+  if (!confirm('立即重新下载所有失败专辑的失败剧集？')) return;
   if (el) el.dataset.busy = '1';
   try {
     const r = await api('/api/retry-failed?download=true', {method: 'POST'});
@@ -1049,9 +1008,12 @@ setInterval(async () => {
 }, 5000);
 
 /* ---------------- init ---------------- */
+history.scrollRestoration = 'manual';
 loadDashboard();
 connectWS();
 loadInitialLogs();
+const initialRoute = albumRouteFromLocation();
+if (initialRoute) openDetail(initialRoute.site, initialRoute.id);
 </script>
 </body>
 </html>

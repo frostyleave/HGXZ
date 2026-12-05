@@ -236,7 +236,8 @@ class Archiver:
         resolved = self.state.upsert_album(
             album.id, album.category, album.title,
             album.episode_count, album.ended, str(candidate),
-            site_name=album.site_name, origin_site=album.origin_site)
+            site_name=album.site_name, origin_site=album.origin_site,
+            online_at=album.online_at, updated_at=album.updated_at)
         if resolved is None:
             LOG.info('album=%s [%s] 与其他站点同名且非本站原创，站点 %s 不更新',
                      album.id, album.title, site.name)
