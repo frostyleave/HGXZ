@@ -151,6 +151,9 @@ button{font-family:inherit}
 .poster-badge{position:absolute;left:8px;top:8px;padding:2px 7px;border-radius:5px;
   font-size:.68em;font-weight:700;backdrop-filter:blur(6px)}
 .poster-badge.origin{background:rgba(168,85,247,.85);color:#fff}
+.poster-badge.deleted{background:rgba(239,68,68,.88);color:#fff;left:auto;right:8px;top:8px}
+.poster-card.deleted{opacity:.62}
+.poster-card.deleted .poster-title{text-decoration:line-through}
 /* Same treatment as the source site's card episode badge: bottom-right,
    translucent dark pill with a thin light border and white text. */
 .poster-status{position:absolute;right:8px;bottom:8px;padding:0 7px;border-radius:6px;
@@ -321,6 +324,11 @@ button{font-family:inherit}
           <option value="">全部订阅状态</option>
           <option value="true">已订阅</option>
           <option value="false">未订阅</option>
+        </select>
+        <select class="select" id="filter-deleted">
+          <option value="">正常专辑</option>
+          <option value="true">仅已删除</option>
+          <option value="all">全部（含已删除）</option>
         </select>
         <select class="select" id="filter-sort">
           <option value="updated">按更新时间</option>
@@ -587,6 +595,7 @@ document.getElementById('filter-category').addEventListener('change', () => load
 document.getElementById('filter-status').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-origin').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-subscribe').addEventListener('change', () => loadAlbums(1));
+document.getElementById('filter-deleted').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-sort').addEventListener('change', () => loadAlbums(1));
 document.getElementById('btn-sort-dir').addEventListener('click', () => {
   sortDesc = !sortDesc;
@@ -600,18 +609,24 @@ function posterCard(a, onClickExpr){
   const total = a.episode_count || 0;
   const subbed = !!a.subscribe;
   const ended = !!a.ended;
+  const deleted = !!a.deleted;
+  // Soft-deleted rows have no media on disk; hide the subscribe star and mark
+  // the card so the restore action is obvious.
+  const subBtn = deleted ? '' : `
+        <button class="sub-btn ${subbed ? 'on' : ''}"
+                data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${subbed ? 1 : 0}"
+                title="${subbed ? '取消订阅' : '订阅'}"
+                onclick="event.stopPropagation();toggleSubscribe(this)">${subbed ? '★' : '☆'}</button>`;
   return `
-    <div class="poster-card" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}"
+    <div class="poster-card${deleted ? ' deleted' : ''}" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}"
          tabindex="0" onclick="${click}" title="${esc(a.title)}"
          onkeydown="if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();${click}}">
       <div class="poster-img">
         <img loading="lazy" src="${albumPath(a)}/poster" alt=""
              onerror="this.outerHTML='&lt;div class=&quot;poster-ph&quot;&gt;🍊&lt;/div&gt;'">
         ${a.origin_site ? '<span class="poster-badge origin">原创</span>' : ''}
-        <button class="sub-btn ${subbed ? 'on' : ''}"
-                data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${subbed ? 1 : 0}"
-                title="${subbed ? '取消订阅' : '订阅'}"
-                onclick="event.stopPropagation();toggleSubscribe(this)">${subbed ? '★' : '☆'}</button>
+        ${deleted ? '<span class="poster-badge deleted">已删除</span>' : ''}
+        ${subBtn}
         <span class="poster-status">${
           ended ? '已完结' : '连载中'}(${total})</span>
       </div>
@@ -661,6 +676,8 @@ async function loadAlbums(page){
   if (order) params.set('order', order);
   params.set('direction', sortDesc ? 'desc' : 'asc');
   if (search) params.set('search', search);
+  const deletedFilter = document.getElementById('filter-deleted').value;
+  if (deletedFilter) params.set('deleted', deletedFilter);
   params.set('page', page);
   params.set('page_size', ALBUM_PAGE_SIZE);
 
@@ -813,10 +830,14 @@ async function loadDetail(site, albumId){
                 <dt>存储路径</dt><dd>${esc(a.directory || '-')}</dd>
               </dl>
               <div class="detail-actions">
+                ${a.deleted ? `
+                <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="undeleteAlbum(this, false)">↩ 恢复（不订阅）</button>
+                <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="undeleteAlbum(this, true)">↩ 恢复并订阅</button>
+                ` : `
                 <button class="btn btn-primary btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="syncAlbum(this)">🔄 同步此专辑</button>
                 <button class="btn btn-ghost btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" data-sub="${a.subscribe ? 1 : 0}" onclick="toggleSubscribe(this, true)">${a.subscribe ? '★ 已订阅' : '☆ 订阅'}</button>
                 <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="retryAlbum(this)">🔁 重置失败</button>
-                <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="deleteAlbum(this)">🗑 删除此专辑</button>
+                <button class="btn btn-danger btn-sm" data-site="${esc(a.site_name)}" data-id="${esc(a.data_id)}" onclick="deleteAlbum(this)">🗑 删除此专辑</button>`}
               </div>
             </div>
           </div>
@@ -927,6 +948,30 @@ async function deleteAlbum(el){
     }
   } catch(e) {
     toast('删除失败：' + e.message, true);
+    el.disabled = false;
+  }
+}
+async function undeleteAlbum(el, resubscribe){
+  const site = el.dataset.site, id = el.dataset.id;
+  const msg = resubscribe
+    ? '恢复该专辑并重新订阅？\\n已删除的视频文件无法找回，恢复后需通过“同步此专辑”重新下载。'
+    : '恢复该专辑（不订阅）？\\n已删除的视频文件无法找回，恢复后专辑回到列表，可手动同步重新下载。';
+  if (!confirm(msg)) return;
+  el.disabled = true;
+  try {
+    const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/undelete?subscribe=${resubscribe ? 'true' : 'false'}`,
+                        {method: 'POST'});
+    toast(resubscribe ? '已恢复并订阅，可在“同步此专辑”重新下载' : '已恢复到列表');
+    if (currentAlbum && currentAlbum.site === site &&
+        String(currentAlbum.id) === String(id)) {
+      closeDetailView();
+      const tab = currentTabName();
+      switchTab(tab, {fromHistory: true});
+    } else if (document.getElementById('page-albums').classList.contains('active')) {
+      loadAlbums();
+    }
+  } catch(e) {
+    toast('恢复失败：' + e.message, true);
     el.disabled = false;
   }
 }

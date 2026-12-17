@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -30,6 +31,95 @@ from .sites import AlbumRef, Category, IAiShortVideoSite, create_sites
 from .state import StateDB
 
 LOG = logging.getLogger('HGXZ')
+
+
+class DuplicateEpisodeError(RuntimeError):
+    """The downloaded file is byte-identical to a different episode's file."""
+
+
+class _EpisodeDuplicates:
+    """Finds episodes whose files are byte-identical to another episode's.
+
+    A mirror that ignores the episode parameter answers every request with the
+    same manifest, so the same video gets written under every episode name and
+    the album silently ends up holding N copies of one episode.  File sizes are
+    compared first because that is free; a hash is only read when two episodes
+    share a byte count, so the check costs almost nothing on a healthy album.
+    """
+
+    def __init__(self) -> None:
+        self._sizes: dict[int, int] = {}
+        self._paths: dict[int, Path] = {}
+        self._digests: dict[int, str] = {}
+
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        """MD5 of a video file, read in chunks to stay memory-flat."""
+        digest = hashlib.md5()
+        with path.open('rb') as handle:
+            while True:
+                chunk = handle.read(1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def record(self, number: int, path: Path) -> None:
+        """Treat ``path`` as the file standing for episode ``number``."""
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            LOG.warning('无法记录第 %s 集文件大小 %s: %s', number, path.name, exc)
+            return
+        self._sizes[number] = size
+        self._paths[number] = path
+
+    def owner(self, path: Path) -> int | None:
+        """Episode number that recorded ``path``, if any."""
+        for number, known in self._paths.items():
+            if known == path:
+                return number
+        return None
+
+    def forget(self, number: int) -> None:
+        """Stop treating any file as standing for episode ``number``."""
+        self._sizes.pop(number, None)
+        self._paths.pop(number, None)
+        self._digests.pop(number, None)
+
+    def _digest_of(self, number: int) -> str | None:
+        cached = self._digests.get(number)
+        if cached is not None:
+            return cached
+        path = self._paths.get(number)
+        if path is None:
+            return None
+        try:
+            cached = self._file_digest(path)
+        except OSError as exc:
+            LOG.warning('无法校验第 %s 集内容 %s: %s', number, path.name, exc)
+            return None
+        self._digests[number] = cached
+        return cached
+
+    def duplicate_of(self, path: Path) -> int | None:
+        """Episode number whose recorded file is byte-identical to ``path``."""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        candidates = [n for n, known in self._sizes.items() if known == size]
+        if not candidates:
+            return None
+        # Sharing a byte count is suggestive but not proof, so confirm it.
+        try:
+            digest = self._file_digest(path)
+        except OSError:
+            return None
+        for number in candidates:
+            if self._digest_of(number) == digest:
+                return number
+        return None
 
 
 class Archiver:
@@ -583,6 +673,29 @@ class Archiver:
                  site_name, data_id, row['title'], directories)
         return {'albums': 1, 'directories': directories}
 
+    def undelete_album(self, site_name: str, data_id: int, *,
+                       subscribe: bool = False) -> dict | None:
+        """Undo a soft-delete: bring the album back to list/sync flows.
+
+        The delete flow removed the media folder and the display sidecar, so
+        a restored album starts without files: its episode rows are dropped
+        (their paths no longer exist) and the subscription flag is reset per
+        the caller's choice.  The next manual sync ("同步此专辑") re-fetches
+        metadata from the site and re-downloads the episodes as subscribed.
+        """
+        row = self.state.album_row(site_name, data_id)
+        if not row or not int(row['deleted'] or 0):
+            return None
+        album_pk = int(row['id'])
+        self.state.mark_album_undeleted(site_name, data_id,
+                                        subscribe=subscribe)
+        episodes = self.state.delete_episodes(album_pk)
+        LOG.info('已恢复专辑: %s-%s [%s]，清除过期剧集记录 %d 条，订阅=%s',
+                 site_name, data_id, row['title'], episodes,
+                 '是' if subscribe else '否')
+        return {'albums': 1, 'episodes_cleared': episodes,
+                'subscribe': bool(subscribe)}
+
     def settle_display_files(self, site: IAiShortVideoSite, album: Album,
                              album_pk: int, album_dir: Path,
                              done: int) -> None:
@@ -680,6 +793,13 @@ class Archiver:
                     LOG.info('album=%s 封面缺失，开始获取', album.id)
                     self._sync_cover(site, album, poster)
                 show_files_done = True
+        # Every file this album holds, so a second episode holding a copy of the
+        # same video is noticed instead of being reported as complete.
+        seen_content = _EpisodeDuplicates()
+        # Episodes whose stored file turned out to be a copy of another one.
+        # They are re-fetched in this run, so the failure cooldown written for
+        # them must not block the retry it just caused.
+        redownloading: set[int] = set()
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
@@ -688,13 +808,38 @@ class Archiver:
                 # longer matches the one derived from the current title; keep
                 # the sidecar next to the video it actually describes.
                 recorded = self._recorded_video_path(album_pk, number) or video
-                if not recorded.with_suffix('.nfo').exists():
-                    ensure_show_files()
-                    write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
-                                      studio=site.studio)
-                done += 1
-                LOG.debug('album=%s ep=%s 已下载，跳过 (%s)', album.id, number, recorded.name)
-                continue
+                # A duplicate written by an earlier run is stored as done, so it
+                # has to be checked here too or it would never be replaced.
+                twin = seen_content.duplicate_of(recorded)
+                seen_content.record(number, recorded)
+                if twin is None:
+                    if not recorded.with_suffix('.nfo').exists():
+                        ensure_show_files()
+                        write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
+                                          studio=site.studio)
+                    done += 1
+                    LOG.debug('album=%s ep=%s 已下载，跳过 (%s)', album.id, number, recorded.name)
+                    continue
+                if seen_content.owner(recorded) != number:
+                    # Another episode records this same path, so removing it
+                    # would take that episode's video away too.  Leave it in
+                    # place rather than trading one wrong episode for two.
+                    LOG.info('album=%s ep=%s 文件与第 %s 集共用，保留原文件',
+                             album.id, number, twin)
+                    if not recorded.with_suffix('.nfo').exists():
+                        ensure_show_files()
+                        write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
+                                          studio=site.studio)
+                    done += 1
+                    continue
+                self.state.mark_episode(album_pk, number, str(recorded), 'failed')
+                redownloading.add(number)
+                LOG.warning('album=%s ep=%s 已记录文件与第 %s 集内容相同，将重新下载',
+                            album.id, number, twin)
+                # Drop the copy so the download below fetches the real episode.
+                for stale in (recorded, recorded.with_suffix('.nfo')):
+                    stale.unlink(missing_ok=True)
+                seen_content.forget(number)
             # A rename on the site must not trigger a re-download of episodes
             # that are already sitting in this folder under the old name.
             existing = self._find_episode_video(season_dir, number)
@@ -706,22 +851,30 @@ class Archiver:
                 try:
                     info = probe_media(existing)
                     if validate_media(info, self.minimum_duration):
-                        self.state.mark_episode(album_pk, number, str(existing), 'done',
-                                                info.get('size', 0))
-                        if not existing.with_suffix('.nfo').exists():
-                            ensure_show_files()
-                            write_episode_nfo(existing.with_suffix('.nfo'), album,
-                                              ep, studio=site.studio)
-                        done += 1
-                        LOG.info('album=%s ep=%s 已有文件有效，跳过下载 (%.0f 秒)',
-                                 album.id, number, info.get('duration', 0))
-                        continue
-                    LOG.warning('album=%s ep=%s 已有文件时长/轨道无效，将重新下载: %s',
-                                album.id, number, info)
+                        twin = seen_content.duplicate_of(existing)
+                        if twin is None:
+                            seen_content.record(number, existing)
+                            self.state.mark_episode(album_pk, number, str(existing), 'done',
+                                                    info.get('size', 0))
+                            if not existing.with_suffix('.nfo').exists():
+                                ensure_show_files()
+                                write_episode_nfo(existing.with_suffix('.nfo'), album,
+                                                  ep, studio=site.studio)
+                            done += 1
+                            LOG.info('album=%s ep=%s 已有文件有效，跳过下载 (%.0f 秒)',
+                                     album.id, number, info.get('duration', 0))
+                            continue
+                        # Adopting it would leave two episodes holding the same
+                        # video, so it is replaced by a fresh download instead.
+                        LOG.warning('album=%s ep=%s 已有文件与第 %s 集内容相同，将重新下载: %s',
+                                    album.id, number, twin, existing.name)
+                    else:
+                        LOG.warning('album=%s ep=%s 已有文件时长/轨道无效，将重新下载: %s',
+                                    album.id, number, info)
                 except Exception as exc:
                     LOG.warning('album=%s ep=%s 已有文件探测失败，将重新下载: %s',
                                 album.id, number, exc)
-            if not force:
+            if not force and number not in redownloading:
                 failed_at = self.state.episode_failed_at(album_pk, number)
                 if failed_at:
                     try:
@@ -742,6 +895,17 @@ class Archiver:
                         album.id, number, video,
                         minimum_duration=self.minimum_duration,
                         timeout=self.episode_timeout)
+                    twin = seen_content.duplicate_of(video)
+                    if twin is not None:
+                        # The mirror served another episode's manifest.  Failing
+                        # the episode is what gets it re-fetched; accepting the
+                        # copy would leave an album that looks complete but is
+                        # really one episode repeated.
+                        video.unlink(missing_ok=True)
+                        raise DuplicateEpisodeError(
+                            f'第 {number} 集内容与第 {twin} 集完全相同，'
+                            f'线路忽略了集数参数')
+                    seen_content.record(number, video)
                     self.state.mark_episode(album_pk, number, str(video), 'done',
                                             info.get('size', 0))
                     ensure_show_files()

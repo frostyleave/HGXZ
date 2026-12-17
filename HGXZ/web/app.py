@@ -131,11 +131,14 @@ def create_app() -> FastAPI:
         direction: str = Query('desc'),
         page: int | None = Query(None, ge=1),
         page_size: int = Query(40, ge=1, le=200),
+        # Album visibility filter: '' (normal only) | 'true' (only deleted) |
+        # 'all' (both).  Kept as a string so the tri-state survives the query.
+        deleted: str | None = Query(None),
     ):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         filters = dict(category=category, status=status, search=search,
-                       origin=origin, subscribe=subscribe)
+                       origin=origin, subscribe=subscribe, deleted=deleted)
         descending = (direction or 'desc').strip().lower() != 'asc'
         if page is None:
             # Unpaginated form kept for the dashboard aggregates.
@@ -157,7 +160,7 @@ def create_app() -> FastAPI:
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
         row = _state_db.album_row(site_name, data_id)
-        if not row or row['deleted']:
+        if not row:
             return JSONResponse({'error': 'not found'}, 404)
         if not _state_db.set_subscribe(site_name, data_id, subscribe):
             return JSONResponse({'error': 'not found'}, 404)
@@ -207,6 +210,39 @@ def create_app() -> FastAPI:
             return JSONResponse({'error': 'not found'}, 404)
         LOG.info('删除专辑完成: %s', result)
         return {'status': 'deleted', **result}
+
+    @app.post('/api/albums/{site_name}/{data_id}/undelete')
+    async def undelete_album(site_name: str, data_id: int,
+                             subscribe: bool = Query(False)):
+        """Undo a soft-delete: restore the album row to normal lists.
+
+        Media files removed at delete time are not recoverable; the album
+        re-appears without them and a manual sync (optionally re-subscribed)
+        re-downloads its episodes.
+        """
+        if not _state_db or not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        row = _state_db.album_row(site_name, data_id)
+        if not row or not row['deleted']:
+            return JSONResponse({'error': 'not found'}, 404)
+        archiver = _archiver_ref[0]
+        if not try_acquire_sync():
+            return JSONResponse({'error': '同步正在进行中'}, 409)
+        try:
+            result = await asyncio.to_thread(
+                archiver.undelete_album, site_name, data_id,
+                subscribe=subscribe)
+            mark_sync_finished()
+        except Exception as exc:
+            _sync_status['last_error'] = str(exc)
+            LOG.exception('恢复专辑失败: %s', exc)
+            return JSONResponse({'error': str(exc)}, 500)
+        finally:
+            release_sync()
+        if not result:
+            return JSONResponse({'error': 'not found'}, 404)
+        LOG.info('恢复专辑完成: %s', result)
+        return {'status': 'restored', **result}
 
     @app.get('/api/albums/{site_name}/{data_id}/poster')
     async def album_poster(site_name: str, data_id: int):

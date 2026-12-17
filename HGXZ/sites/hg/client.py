@@ -14,6 +14,12 @@ from ...util import display_url
 
 LOG = logging.getLogger(__name__)
 
+# A line that was caught serving the wrong episode is skipped for this long
+# before being tried again.  Line hostnames are re-resolved on every task, so
+# the cache only ever applies within one run; the timeout just keeps a mirror
+# that was fixed mid-run from staying blacklisted forever.
+UNTRUSTED_LINE_RECHECK_SECONDS = 6 * 3600.0
+
 # A request that takes longer than this is worth calling out: it usually means
 # a dead proxy, DNS pollution, or a CDN that stopped responding.
 SLOW_REQUEST_SECONDS = 8.0
@@ -214,6 +220,9 @@ class HgClient:
         self.last_request = 0.0
         self.user_agent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36'
         self._backup_requests = 0
+        # Hosts caught answering with the wrong episode.  Keyed by URL so the
+        # check survives line re-resolution, which reorders this list.
+        self._untrusted: dict[str, float] = {}
 
     def _throttle(self) -> None:
         wait = self.request_interval - (time.monotonic() - self.last_request)
@@ -258,6 +267,9 @@ class HgClient:
         configured base_url keeps being used.
         """
         lines: list[str] = []
+        # Line hostnames are freshly resolved every task, so a previous task's
+        # blacklist must not silence a line that has since been fixed.
+        self._untrusted.clear()
         for page in self.line_pages:
             try:
                 source = self._fetch_direct(page)
@@ -350,40 +362,167 @@ class HgClient:
     def get_bytes(self, url: str) -> bytes:
         return self._request('GET', url)
 
-    def play_url(self, album_id: int, episode: int) -> str:
-        # The site now serves the playable manifest from
-        # POST /api/videos/<id>/episodes/<ep>/playback (data.streams.main).
-        # The legacy GET /api/videos/<id>/play still answers status=1 but
-        # responds with an empty video_url, so try the new endpoint first and
-        # fall back to the old one for mirrors that have not switched yet.
-        if self.use_playback_api:
-            try:
-                raw = self._request(
-                    'POST',
-                    f'/api/videos/{int(album_id)}/episodes/{int(episode)}/playback',
-                    data=b'{}',
-                    headers={'Content-Type': 'application/json'},
-                )
-                payload = json.loads(raw)
-                if payload.get('status') == 1:
-                    streams = (payload.get('data') or {}).get('streams') or {}
-                    url = (streams.get('main') or streams.get('hevc') or '').strip()
-                    if url:
-                        return url
-                else:
-                    LOG.warning('playback endpoint returned status=%s msg=%s',
-                                payload.get('status'), payload.get('msg'))
-            except (HTTPError, URLError, TimeoutError, ConnectionError, OSError, ValueError) as error:
-                LOG.warning('playback endpoint failed (%s); falling back to legacy play endpoint', error)
+    def _request_from(self, host: str, method: str, path: str, *,
+                      data: bytes | None = None,
+                      headers: dict | None = None) -> bytes:
+        """One attempt against one explicit host, with no automatic failover.
 
-        raw = self._request('GET', f'/api/videos/{int(album_id)}/play?' + urlencode({'ep': int(episode)}))
-        payload = json.loads(raw)
+        :meth:`_request` picks a host on its own and cannot judge the payload,
+        which is not enough for requests whose answer has to be checked before
+        it is used.  Callers that validate the response drive the candidate
+        list themselves and use this for each attempt.
+        """
+        self._throttle()
+        url = host + path
+        request_headers = {'User-Agent': self.user_agent, 'Referer': host + '/'}
+        request_headers.update(headers or {})
+        req = Request(url, method=method, data=data, headers=request_headers)
+        label = display_url(url)
+        LOG.info('%s %s 请求中', method, label)
+        started = time.monotonic()
+        with urlopen(req, timeout=self.timeout) as response:
+            body = response.read()
+            status = getattr(response, 'status', None)
+        elapsed = time.monotonic() - started
+        LOG.info('%s %s -> %s, %d 字节, 用时 %.2f 秒',
+                 method, label, status, len(body), elapsed)
+        if elapsed >= SLOW_REQUEST_SECONDS:
+            LOG.warning('%s %s 响应较慢: 用时 %.1f 秒', method, label, elapsed)
+        return body
+
+    def _legacy_play_candidates(self) -> list[str]:
+        """Every host to try, primary line first, each used at most once."""
+        return [host for host in self._candidates(False) if host]
+
+    @staticmethod
+    def _answer_episode(payload: object) -> int | None:
+        """Which episode a play response actually describes.
+
+        ``None`` when the reply carries no episode number, which leaves the
+        response usable but unverifiable.
+        """
+        if not isinstance(payload, dict) or payload.get('status') != 1:
+            return None
+        data = payload.get('data')
+        if not isinstance(data, dict):
+            return None
+        try:
+            return int(data.get('ep_num'))
+        except (TypeError, ValueError):
+            return None
+
+    def _blacklist_line(self, host: str, episode: int, got: object) -> None:
+        self._untrusted[host] = time.monotonic()
+        LOG.warning('线路 %s 忽略了 ep=%s 参数（返回 ep_num=%s），本次任务改用其它线路',
+                    display_url(host), episode, got)
+
+    def _trusted_line(self, host: str) -> bool:
+        marked = self._untrusted.get(host)
+        if marked is None:
+            return True
+        return (time.monotonic() - marked) >= UNTRUSTED_LINE_RECHECK_SECONDS
+
+    def play_url(self, album_id: int, episode: int) -> str:
+        """Return the manifest for one episode, verified against the request.
+
+        Several mirrors answer ``GET /api/videos/<id>/play?ep=N`` with HTTP 200
+        and ``status=1`` while serving an episode they picked themselves, which
+        silently writes the same file under every episode name.  A reply is
+        therefore only accepted once it names the episode that was asked for,
+        and a line that answers with the wrong one is dropped for this task.
+        """
+        if self.use_playback_api:
+            url = self._playback_url(album_id, episode)
+            if url:
+                return url
+        return self._legacy_play_url(album_id, episode)
+
+    def _playback_url(self, album_id: int, episode: int) -> str:
+        """Manifest from POST .../episodes/<ep>/playback, or '' if unusable."""
+        try:
+            raw = self._request(
+                'POST',
+                f'/api/videos/{int(album_id)}/episodes/{int(episode)}/playback',
+                data=b'{}',
+                headers={'Content-Type': 'application/json'},
+            )
+        except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
+            LOG.warning('playback endpoint failed (%s); falling back to legacy play endpoint', error)
+            return ''
+        try:
+            payload = json.loads(raw)
+        except ValueError as error:
+            LOG.warning('playback endpoint returned unparsable JSON (%s)', error)
+            return ''
         if payload.get('status') != 1:
-            raise RuntimeError(payload.get('msg') or 'play endpoint failed')
-        url = ((payload.get('data') or {}).get('video_url') or '').strip()
+            LOG.warning('playback endpoint returned status=%s msg=%s',
+                        payload.get('status'), payload.get('msg'))
+            return ''
+        streams = (payload.get('data') or {}).get('streams') or {}
+        url = (streams.get('main') or streams.get('hevc') or '').strip()
         if not url:
-            raise RuntimeError('empty video_url')
+            LOG.warning('playback endpoint returned no stream URL')
+            return ''
+        got = self._answer_episode(payload)
+        if got is not None and got != episode:
+            LOG.warning('playback endpoint returned ep_num=%s for episode %s',
+                        got, episode)
+            return ''
         return url
+
+    def _legacy_play_url(self, album_id: int, episode: int) -> str:
+        """Manifest from the legacy play endpoint, walking trusted hosts."""
+        path = (f'/api/videos/{int(album_id)}/play?'
+                + urlencode({'ep': int(episode)}))
+        candidates = self._legacy_play_candidates()
+        trusted = [host for host in candidates if self._trusted_line(host)]
+        skipped = [host for host in candidates if host not in trusted]
+        if skipped:
+            LOG.info('ep=%s 跳过已判定为不可信的线路: %s', episode,
+                     ', '.join(display_url(host) for host in skipped))
+        if not trusted:
+            # Every line failed the check once already.  Trying them again beats
+            # failing the episode: a mirror may have recovered, and a wrong but
+            # valid file is still better than nothing.
+            LOG.warning('ep=%s 所有线路都未通过校验，重试全部线路', episode)
+            trusted = candidates
+        errors: list[str] = []
+        for host in trusted:
+            try:
+                raw = self._request_from(host, 'GET', path)
+            except (HTTPError, URLError, TimeoutError, ConnectionError, OSError) as error:
+                LOG.warning('%s ep=%s 播放接口失败: %s', display_url(host), episode, error)
+                errors.append(str(error))
+                continue
+            try:
+                payload = json.loads(raw)
+            except ValueError as error:
+                LOG.warning('%s ep=%s 播放接口返回非 JSON: %s',
+                            display_url(host), episode, error)
+                errors.append(f'invalid JSON: {error}')
+                continue
+            if payload.get('status') != 1:
+                message = payload.get('msg') or 'play endpoint failed'
+                LOG.warning('%s ep=%s status=%s: %s',
+                            display_url(host), episode, payload.get('status'), message)
+                errors.append(str(message))
+                continue
+            url = ((payload.get('data') or {}).get('video_url') or '').strip()
+            if not url:
+                LOG.warning('%s ep=%s 返回空 video_url', display_url(host), episode)
+                errors.append('empty video_url')
+                continue
+            got = self._answer_episode(payload)
+            if got is None:
+                # No episode number to check; the URL is all we have.
+                return url
+            if got == episode:
+                return url
+            self._blacklist_line(host, episode, got)
+            errors.append(f'ep_num={got} (asked {episode})')
+        raise RuntimeError(
+            f'no line served episode {episode} correctly; last answers: '
+            + '; '.join(errors[-3:]))
 
     def cover_url(self, album_id: int) -> str:
         body = json.dumps({'items': [{'type': 'video', 'id': int(album_id)}]}, ensure_ascii=False).encode()

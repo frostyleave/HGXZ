@@ -131,6 +131,14 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount
 
+    def delete_episodes(self, album_pk: int) -> int:
+        """Drop only the episode rows, keep the album row; returns count."""
+        with self._lock:
+            cursor = self.conn.execute(
+                'DELETE FROM j_episodes WHERE album_id=?', (int(album_pk),))
+            self.conn.commit()
+            return cursor.rowcount
+
     def upsert_album(self, data_id: int, category: str, title: str,
                      episode_count: int, ended: bool, directory: str = '',
                      *, site_name: str = '',
@@ -234,6 +242,27 @@ class StateDB:
                 'UPDATE j_albums SET deleted=1, subscribe=0 '
                 'WHERE site_name=? AND data_id=?',
                 (site_name, data_id))
+            self.conn.commit()
+            return cursor.rowcount > 0
+
+    def mark_album_undeleted(self, site_name: str, data_id: int,
+                             subscribe: bool | None = None) -> bool:
+        """Undo a soft-delete: bring the row back to the WebUI/sync flows.
+
+        ``subscribe`` restores the subscription flag when given; ``None``
+        leaves it untouched (the delete flow cleared it to 0).
+        """
+        with self._lock:
+            if subscribe is None:
+                cursor = self.conn.execute(
+                    'UPDATE j_albums SET deleted=0 '
+                    'WHERE site_name=? AND data_id=?',
+                    (site_name, data_id))
+            else:
+                cursor = self.conn.execute(
+                    'UPDATE j_albums SET deleted=0, subscribe=? '
+                    'WHERE site_name=? AND data_id=?',
+                    (1 if subscribe else 0, site_name, data_id))
             self.conn.commit()
             return cursor.rowcount > 0
 
@@ -366,9 +395,18 @@ class StateDB:
 
     def _album_where(self, category: str | None, status: str | None,
                      search: str | None, origin: str | None,
-                     subscribe: bool | None = None) -> tuple[str, list]:
+                     subscribe: bool | None = None,
+                     deleted: str | None = None) -> tuple[str, list]:
         """Shared WHERE clause for the WebUI album list and its count."""
-        where = ['1=1', 'a.deleted = 0']
+        where = ['1=1']
+        # ``deleted`` filter: None/'' = normal albums only (default),
+        # 'false' = normal only, 'true' = only soft-deleted, 'all' = both.
+        if (deleted or '').lower() == 'true':
+            where.append('a.deleted = 1')
+        elif (deleted or '').lower() == 'all':
+            pass
+        else:
+            where.append('a.deleted = 0')
         params: list = []
         blocked_sql, blocked_params = self._blocked_clause('a')
         where.append(blocked_sql)
@@ -404,9 +442,10 @@ class StateDB:
                    order: str = 'auto',
                    descending: bool = True,
                    limit: int | None = None,
-                   offset: int = 0) -> list[dict]:
+                   offset: int = 0,
+                   deleted: str | None = None) -> list[dict]:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe)
+                                          subscribe, deleted)
         order_sql = self._album_order(order, descending)
         query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
                  'COALESCE(e.failed_count, 0) AS failed_count'
@@ -421,16 +460,17 @@ class StateDB:
                      status: str | None = None,
                      search: str | None = None,
                      origin: str | None = None,
-                     subscribe: bool | None = None) -> int:
+                     subscribe: bool | None = None,
+                     deleted: str | None = None) -> int:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe)
+                                          subscribe, deleted)
         query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
         with self._lock:
             return self.conn.execute(query, params).fetchone()['c']
 
     def album_with_episodes(self, site_name: str, data_id: int) -> dict | None:
         album = self.album_row(site_name, data_id)
-        if not album or album['deleted'] or self._row_blocked(album):
+        if not album or self._row_blocked(album):
             return None
         album_pk = int(album['id'])
         with self._lock:
