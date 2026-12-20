@@ -7,11 +7,24 @@ from pathlib import Path
 from xml.etree.ElementTree import Element, ElementTree, SubElement, indent
 
 # ``<title> [<site>-<id>]``; the site segment keeps albums from different
-# adapters apart even when their numeric IDs collide.
-ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[([A-Za-z0-9_-]+)-(\d+)\]$')
+# adapters apart even when their IDs collide.  Album IDs are numeric on the
+# ``hg-*`` platform and UUIDs on 香蕉短剧, so the ID part accepts both.
+ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[([A-Za-z0-9_]+)-([A-Za-z0-9_-]+)\]$')
 
 # Default tag blocklist; config.json's ``filter.blocked_tags`` overrides it.
 DEFAULT_BLOCKED_TAGS = ('男同',)
+
+
+def normalize_data_id(value: int | str) -> int | str:
+    """Normalize a site album ID coming from a URL, CLI flag or folder name.
+
+    Numeric IDs stay ints (matching the ``hg-*`` sites and existing rows);
+    UUID strings pass through unchanged.
+    """
+    text = str(value).strip()
+    if text.isdigit():
+        return int(text)
+    return text
 
 
 def tags_blocked(tags: list[str] | tuple[str, ...] | None,
@@ -24,7 +37,7 @@ def tags_blocked(tags: list[str] | tuple[str, ...] | None,
 
 @dataclass
 class Album:
-    id: int
+    id: int | str
     category: str
     title: str
     plot: str
@@ -54,7 +67,7 @@ class Album:
 
 @dataclass
 class Episode:
-    album_id: int
+    album_id: int | str
     number: int
     title: str
     plot: str

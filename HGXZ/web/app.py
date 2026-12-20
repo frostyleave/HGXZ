@@ -10,6 +10,7 @@ from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from ..core import normalize_data_id
 from ..state import StateDB
 from .log_handler import LogBuffer
 
@@ -66,14 +67,14 @@ def _display_dir() -> Path | None:
     return getattr(_archiver_ref[0], 'albums_dir', None)
 
 
-def _display_poster(site_name: str, data_id: int) -> Path | None:
+def _display_poster(site_name: str, data_id: int | str) -> Path | None:
     albums_dir = _display_dir()
     if albums_dir is None:
         return None
     return albums_dir / f'{site_name}-{data_id}' / 'poster.jpg'
 
 
-def _poster_sidecar_ok(site_name: str, data_id: int) -> bool:
+def _poster_sidecar_ok(site_name: str, data_id: int | str) -> bool:
     poster = _display_poster(site_name, data_id)
     return bool(poster) and _file_ok(poster)
 
@@ -100,7 +101,7 @@ def create_app() -> FastAPI:
         return FileResponse(STATIC_DIR / 'index.html')
 
     @app.get('/album/{site_name}/{data_id}', response_class=HTMLResponse)
-    async def album_page(site_name: str, data_id: int):
+    async def album_page(site_name: str, data_id: str):
         """Serve the app shell for an album detail URL.
 
         The SPA owns the rendering; this route only makes detail pages
@@ -150,12 +151,13 @@ def create_app() -> FastAPI:
                 'pages': max(1, (total + page_size - 1) // page_size)}
 
     @app.post('/api/albums/{site_name}/{data_id}/subscribe')
-    async def set_album_subscribe(site_name: str, data_id: int,
+    async def set_album_subscribe(site_name: str, data_id: str,
                                   subscribe: bool = Query(...)):
         """Toggle the local subscription flag; automatic syncs download only
         subscribed albums."""
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
+        data_id = normalize_data_id(data_id)
         row = _state_db.album_row(site_name, data_id)
         if not row or row['deleted']:
             return JSONResponse({'error': 'not found'}, 404)
@@ -165,9 +167,10 @@ def create_app() -> FastAPI:
                 'subscribe': subscribe}
 
     @app.get('/api/albums/{site_name}/{data_id}')
-    async def album_detail(site_name: str, data_id: int):
+    async def album_detail(site_name: str, data_id: str):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
+        data_id = normalize_data_id(data_id)
         result = _state_db.album_with_episodes(site_name, data_id)
         if not result:
             return JSONResponse({'error': 'not found'}, 404)
@@ -179,7 +182,7 @@ def create_app() -> FastAPI:
         return result
 
     @app.post('/api/albums/{site_name}/{data_id}/delete')
-    async def delete_album(site_name: str, data_id: int):
+    async def delete_album(site_name: str, data_id: str):
         """Soft-delete one album: remove its media files, keep the DB record.
 
         The sync slot is held while files are deleted so a concurrent sync
@@ -187,6 +190,7 @@ def create_app() -> FastAPI:
         """
         if not _state_db or not _archiver_ref:
             return JSONResponse({'error': 'not ready'}, 503)
+        data_id = normalize_data_id(data_id)
         row = _state_db.album_row(site_name, data_id)
         if not row or row['deleted']:
             return JSONResponse({'error': 'not found'}, 404)
@@ -209,7 +213,7 @@ def create_app() -> FastAPI:
         return {'status': 'deleted', **result}
 
     @app.get('/api/albums/{site_name}/{data_id}/poster')
-    async def album_poster(site_name: str, data_id: int):
+    async def album_poster(site_name: str, data_id: str):
         """Serve the scraped poster so the library list can show real covers.
 
         Albums that never downloaded anything keep their cover in the
@@ -217,6 +221,7 @@ def create_app() -> FastAPI:
         """
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
+        data_id = normalize_data_id(data_id)
         row = _state_db.album_row(site_name, data_id)
         if not row or row['deleted']:
             return JSONResponse({'error': 'not found'}, 404)
@@ -249,9 +254,11 @@ def create_app() -> FastAPI:
 
     @app.post('/api/sync')
     async def trigger_sync(site: str | None = None,
-                           album_id: int | None = None):
+                           album_id: str | None = None):
         if not _archiver_ref:
             return JSONResponse({'error': 'not ready'}, 503)
+        album_id = (normalize_data_id(album_id)
+                    if album_id is not None else None)
         archiver = _archiver_ref[0]
         if not _start_background(
                 'manual-sync',
@@ -262,7 +269,7 @@ def create_app() -> FastAPI:
 
     @app.post('/api/retry-failed')
     async def retry_failed(site: str | None = None,
-                           album_id: int | None = None,
+                           album_id: str | None = None,
                            download: bool = False):
         """Clear failed rows, or (``download=true``) force a re-download.
 
@@ -274,6 +281,8 @@ def create_app() -> FastAPI:
         """
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
+        album_id = (normalize_data_id(album_id)
+                    if album_id is not None else None)
         if not download:
             count = _state_db.reset_failed(site, album_id)
             return {'reset': count}

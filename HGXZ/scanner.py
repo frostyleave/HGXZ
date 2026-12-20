@@ -4,7 +4,7 @@ import logging
 import re
 from pathlib import Path
 
-from .core import ALBUM_DIR_RE
+from .core import ALBUM_DIR_RE, normalize_data_id
 from .download import probe_media, validate_media
 from .state import StateDB
 
@@ -48,7 +48,7 @@ def scan_existing(root: Path, state: StateDB,
 
             title = match.group(1).strip()
             dir_site = match.group(2) or site_name
-            album_id = int(match.group(3))
+            album_id = normalize_data_id(match.group(3))
             result['albums_found'] += 1
 
             # Scanning the filesystem knows nothing about whether a show is

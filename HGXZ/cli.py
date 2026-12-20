@@ -19,6 +19,7 @@ from .core import (
     DEFAULT_BLOCKED_TAGS,
     Episode,
     build_episode_filename,
+    normalize_data_id,
     sanitize_filename,
     tags_blocked,
     write_episode_nfo,
@@ -88,7 +89,7 @@ class Archiver:
             except Exception as exc:
                 LOG.exception('站点 %s 线路解析失败，跳过本站点: %s', site.name, exc)
                 continue
-            seen: set[int] = set()
+            seen: set[int | str] = set()
             for category in site.categories:
                 LOG.info('站点=%s 开始抓取分类列表: %s (%s)',
                          site.name, category.name, category.path)
@@ -109,7 +110,7 @@ class Archiver:
                     LOG.exception('站点=%s 分类=%s 榜单抓取失败: %s',
                                   site.name, category.name, exc)
 
-    def _iter_only_id(self, only_id: int,
+    def _iter_only_id(self, only_id: int | str,
                       only_site: str | None
                       ) -> Iterator[tuple[IAiShortVideoSite, list[AlbumRef], Category]]:
         """Forced single album: no ranking page, one synthetic batch per site.
@@ -147,9 +148,13 @@ class Archiver:
                 pass
         return self.root / library / f'{sanitize_filename(album.title)} [{album.site_name}-{album.id}]'
 
-    def _complete_and_fresh(self, site_name: str, data_id: int) -> bool:
+    def _complete_and_fresh(self, site_name: str, data_id: int | str) -> bool:
         row = self.state.album_row(site_name, data_id)
         if row is None or not row['ended'] or row['episode_count'] < 1:
+            return False
+        if int(row['rewash'] or 0):
+            # Pending wash: keep the album in the pipeline so a later
+            # subscription can replace the old site's videos.
             return False
         if not self.state.album_is_complete(int(row['id']), row['episode_count']):
             return False
@@ -211,7 +216,7 @@ class Archiver:
             return None
         return None
 
-    def sync_album_metadata(self, site: IAiShortVideoSite, album_id: int,
+    def sync_album_metadata(self, site: IAiShortVideoSite, album_id: int | str,
                             category: Category, *,
                             metadata_only: bool = False,
                             max_episodes: int | None = None,
@@ -310,7 +315,7 @@ class Archiver:
                   'episodes_done': 0, 'metadata_only': metadata_only}
         return result, album, album_pk
 
-    def _display_dir(self, site_name: str, data_id: int) -> Path:
+    def _display_dir(self, site_name: str, data_id: int | str) -> Path:
         return self.albums_dir / f'{site_name}-{data_id}'
 
     @staticmethod
@@ -380,7 +385,7 @@ class Archiver:
                 LOG.info('专辑 %s [%s] 未订阅但目录内含视频，保留在媒体库: %s',
                          row['data_id'], row['title'], src)
                 continue
-            target = self._display_dir(row['site_name'], int(row['data_id']))
+            target = self._display_dir(row['site_name'], row['data_id'])
             try:
                 if target.exists():
                     # Sidecar already holds newer data for this album; the
@@ -419,7 +424,7 @@ class Archiver:
         next full sync rewrites the file with fresh site data anyway).
         """
         album = {
-            'id': int(row['data_id']),
+            'id': row['data_id'],
             'category': row['category'],
             'title': row['title'],
             'plot': '',
@@ -461,7 +466,7 @@ class Archiver:
                     site.categories[0])
 
     def save_display_info(self, site: IAiShortVideoSite, album: Album,
-                          row_key: tuple[str, int] | None = None) -> None:
+                          row_key: tuple[str, int | str] | None = None) -> None:
         """Keep the fields the WebUI needs for an album that has no media.
 
         Unsubscribed albums and albums whose downloads all failed never get a
@@ -497,7 +502,7 @@ class Archiver:
         (target / 'album.json').write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
 
-    def remove_display_info(self, site_name: str, data_id: int) -> None:
+    def remove_display_info(self, site_name: str, data_id: int | str) -> None:
         """Drop the sidecar once the album has a real media folder."""
         target = self._display_dir(site_name, data_id)
         if not target.is_dir():
@@ -510,7 +515,7 @@ class Archiver:
         except OSError as exc:
             LOG.warning('album=%s 展示信息清理失败: %s', data_id, exc)
 
-    def _remove_album_files(self, site_name: str, data_id: int,
+    def _remove_album_files(self, site_name: str, data_id: int | str,
                             directory: str) -> int:
         """Delete one album's media folder and display sidecar.
 
@@ -562,7 +567,7 @@ class Archiver:
         albums = episodes = directories = 0
         for row in rows:
             site_name = row['site_name']
-            data_id = int(row['data_id'])
+            data_id = row['data_id']
             directories += self._remove_album_files(
                 site_name, data_id, row.get('directory') or '')
             episodes += self.state.delete_album(int(row['id']))
@@ -571,7 +576,7 @@ class Archiver:
         return {'albums': albums, 'episodes': episodes,
                 'directories': directories}
 
-    def delete_album(self, site_name: str, data_id: int) -> dict | None:
+    def delete_album(self, site_name: str, data_id: int | str) -> dict | None:
         """Soft-delete an album: remove its files, keep its DB row/history."""
         row = self.state.album_row(site_name, data_id)
         if not row:
@@ -596,7 +601,7 @@ class Archiver:
         under the *stored* site/data_id, not this site's.
         """
         row = self.state.album_row_by_pk(album_pk)
-        row_key = ((row['site_name'], int(row['data_id']))
+        row_key = ((row['site_name'], row['data_id'])
                    if row else (album.site_name, album.id))
         # A cross-site takeover can leave a sidecar under this site's own key
         # from a previous run; whichever branch runs, that key is orphaned.
@@ -655,6 +660,19 @@ class Archiver:
         if not force and not (row and int(row['subscribe'] or 0)):
             LOG.info('album=%s [%s] 未订阅，自动任务跳过下载', album.id, album.title)
             return 0, []
+        # 洗版: an original site took over this album from another site.  On
+        # the first actual download pass reset old episodes to ``stale`` so
+        # they are re-downloaded from the owning site and overwrite the old
+        # files; later passes keep going until every episode is replaced.
+        rewash_state = int(row['rewash'] or 0) if row else 0
+        rewash = rewash_state > 0
+        if rewash_state == 1:
+            stale = self.state.begin_rewash(album_pk)
+            LOG.info('album=%s [%s] 洗版开始: 旧站剧集 %d 集将重新下载覆盖',
+                     album.id, album.title, stale)
+        elif rewash:
+            LOG.info('album=%s [%s] 洗版继续: 重新下载剩余旧剧集',
+                     album.id, album.title)
         season_dir = album_dir / 'Season 01'
         done = 0
         failed_episodes: list[int] = []
@@ -700,7 +718,11 @@ class Archiver:
             existing = self._find_episode_video(season_dir, number)
             if existing is None and video.exists():
                 existing = video
-            if existing is not None:
+            # While washing, an existing file is the old site's copy: keep it
+            # until the new download succeeds, then replace/remove it instead
+            # of adopting it as already downloaded.
+            old_file = existing if rewash else None
+            if existing is not None and not rewash:
                 LOG.info('album=%s ep=%s 发现已有文件，校验中: %s',
                          album.id, number, existing.name)
                 try:
@@ -747,6 +769,16 @@ class Archiver:
                     ensure_show_files()
                     write_episode_nfo(video.with_suffix('.nfo'), album, ep,
                                       studio=site.studio)
+                    if (old_file is not None and old_file != video
+                            and old_file.exists()):
+                        try:
+                            old_file.unlink()
+                            old_file.with_suffix('.nfo').unlink(missing_ok=True)
+                            LOG.info('album=%s ep=%s 洗版已移除旧文件: %s',
+                                     album.id, number, old_file.name)
+                        except OSError as exc:
+                            LOG.warning('album=%s ep=%s 旧文件移除失败: %s',
+                                        album.id, number, exc)
                     done += 1
                     succeeded = True
                     size_mb = (info.get('size', 0) or 0) / (1024 * 1024)
@@ -758,6 +790,7 @@ class Archiver:
                     err_msg = str(exc).lower()
                     is_permanent = any(k in err_msg for k in (
                         'empty video_url', 'play endpoint failed', 'not found', '404', '403',
+                        'payment_required', 'guest_daily_limit_reached', '需要会员或购买',
                         '不存在', '已下架', '下架'
                     ))
                     LOG.warning('album=%s ep=%s attempt=%s failed=%s',
@@ -785,6 +818,9 @@ class Archiver:
             # flip (or a title change) still reaches Emby even when this sync
             # added no new episode.
             ensure_show_files()
+        if rewash and self.state.album_is_complete(album_pk, album.episode_count):
+            self.state.clear_rewash(album_pk)
+            LOG.info('album=%s [%s] 洗版完成', album.id, album.title)
         if pending and done == limit:
             LOG.info('album=%s [%s] 全部 %d 集已下载完毕', album.id, album.title, limit)
         if failed_episodes:
@@ -793,7 +829,7 @@ class Archiver:
         return done, failed_episodes
 
     def retry_failed_albums(self, *, site_name: str | None = None,
-                            data_id: int | None = None,
+                            data_id: int | str | None = None,
                             metadata_only: bool = False,
                             max_episodes: int | None = None
                             ) -> tuple[list[dict], int]:
@@ -830,7 +866,7 @@ class Archiver:
                 failures += len(albums)
                 continue
             for row in albums:
-                album_id = int(row['data_id'])
+                album_id = row['data_id']
                 category = next((c for c in site.categories
                                  if c.name == row['category']), site.categories[0])
                 LOG.info('重试失败剧集: 站点=%s album=%s [%s] 失败 %s 集',
@@ -1044,9 +1080,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog='HGXZ', description='黄果下载')
     parser.add_argument('--config', default='/config/config.json')
     parser.add_argument('--metadata-only', action='store_true')
-    parser.add_argument('--only-id', type=int)
+    parser.add_argument('--only-id', type=str,
+                        help='站点内专辑 ID（数字或 UUID）')
     parser.add_argument('--only-site',
-                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub）')
+                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub / xiangjiao）')
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')
@@ -1073,8 +1110,10 @@ def main() -> int:
             logging.getLogger('HGXZ').warning('failed to set umask=%s: %s', umask_val, exc)
     config = load_config(Path(args.config))
     LOG.info('配置已加载: %s', Path(args.config).resolve())
+    only_id = (normalize_data_id(args.only_id)
+               if args.only_id is not None else None)
     LOG.info('启动参数: metadata_only=%s only_id=%s only_site=%s max_albums=%s max_episodes=%s daemon=%s',
-             args.metadata_only, args.only_id, args.only_site, args.max_albums,
+             args.metadata_only, only_id, args.only_site, args.max_albums,
              args.max_episodes, args.daemon)
 
     if args.daemon:
@@ -1102,7 +1141,7 @@ def main() -> int:
     archiver = Archiver(config)
     try:
         results, failures = archiver.scan(
-            metadata_only=args.metadata_only, only_id=args.only_id,
+            metadata_only=args.metadata_only, only_id=only_id,
             only_site=args.only_site, max_albums=args.max_albums,
             max_episodes=args.max_episodes)
     finally:

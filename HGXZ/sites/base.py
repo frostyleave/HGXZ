@@ -31,7 +31,7 @@ class AlbumRef:
     request entirely; ``None`` means the adapter must fetch ``fetch_album``.
     """
 
-    id: int
+    id: int | str
     is_origin: bool | None = None
     album: Album | None = None
 
@@ -97,7 +97,7 @@ class IAiShortVideoSite(ABC):
         yield self.discover(category)
 
     @abstractmethod
-    def fetch_album(self, album_id: int, category: Category, *,
+    def fetch_album(self, album_id: int | str, category: Category, *,
                     is_origin: bool | None = None) -> Album:
         """Fetch and parse the album detail page.
 
@@ -106,7 +106,7 @@ class IAiShortVideoSite(ABC):
         """
 
     @abstractmethod
-    def save_cover(self, album_id: int, destination: Path,
+    def save_cover(self, album_id: int | str, destination: Path,
                    fallback_url: str = '') -> str:
         """Fetch, decode and write the album cover.
 
@@ -115,7 +115,7 @@ class IAiShortVideoSite(ABC):
         """
 
     @abstractmethod
-    def download_episode(self, album_id: int, episode: int, destination: Path,
+    def download_episode(self, album_id: int | str, episode: int, destination: Path,
                          *, minimum_duration: float = 3.0,
                          timeout: float | None = 1800.0) -> dict:
         """Download one episode into ``destination`` and return media info."""

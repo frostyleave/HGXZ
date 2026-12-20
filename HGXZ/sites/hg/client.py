@@ -300,7 +300,8 @@ class HgClient:
                 candidates = [self.base_urls[0], self.base_url, *[url for url in self.base_urls if url not in (self.base_urls[0], self.base_url)]]
         return candidates
 
-    def _request(self, method: str, path: str, *, data: bytes | None = None, headers: dict | None = None) -> bytes:
+    def _request(self, method: str, path: str, *, data: bytes | None = None,
+                 headers: dict | None = None, failover_4xx: bool = True) -> bytes:
         self._throttle()
         is_absolute = path.startswith('http')
         candidates = self._candidates(is_absolute)
@@ -338,6 +339,10 @@ class HgClient:
                     last_error = error
                     LOG.warning('%s %s 失败 (用时 %.2f 秒): %s', method, label, elapsed, error)
                     if is_absolute or index == len(candidates) - 1:
+                        raise
+                    if not failover_4xx and 400 <= error.code < 500:
+                        # Application-level client errors (auth, payment,
+                        # validation) are not a sign of a dead mirror line.
                         raise
                     LOG.warning('尝试下一个站点: %s', candidates[index + 1])
             raise last_error or RuntimeError('site request failed')

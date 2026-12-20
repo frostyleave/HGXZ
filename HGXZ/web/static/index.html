@@ -397,7 +397,7 @@ let detailSeq = 0;
 // Album identity is (site_name, data_id): sites use independent ID spaces, so
 // a bare numeric ID is ambiguous in the API routes.
 function albumPath(a){
-  return '/api/albums/' + encodeURIComponent(a.site_name) + '/' + a.data_id;
+  return '/api/albums/' + encodeURIComponent(a.site_name) + '/' + encodeURIComponent(a.data_id);
 }
 let allLogs = [], albumCache = [], albumPage = 1, sortDesc = true;
 const ALBUM_PAGE_SIZE = 40;
@@ -459,12 +459,12 @@ function currentTabName(){
 }
 
 function albumPagePath(site, id){
-  return '/album/' + encodeURIComponent(site) + '/' + id;
+  return '/album/' + encodeURIComponent(site) + '/' + encodeURIComponent(id);
 }
 
 function albumRouteFromLocation(){
-  const match = location.pathname.match(/^\/album\/([^/]+)\/(\d+)\/?$/);
-  return match ? {site: decodeURIComponent(match[1]), id: match[2]} : null;
+  const match = location.pathname.match(/^\/album\/([^/]+)\/([^/]+)\/?$/);
+  return match ? {site: decodeURIComponent(match[1]), id: decodeURIComponent(match[2])} : null;
 }
 
 async function switchTab(page, opts = {}){
@@ -685,7 +685,7 @@ async function toggleSubscribe(el, refreshDetail){
   const site = el.dataset.site, id = el.dataset.id;
   const next = el.dataset.sub !== '1';
   try {
-    const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/subscribe?subscribe=${next ? 'true' : 'false'}`,
+    const r = await api(`/api/albums/${encodeURIComponent(site)}/${encodeURIComponent(id)}/subscribe?subscribe=${next ? 'true' : 'false'}`,
                         {method: 'POST'});
     toast(r.subscribe ? '已订阅' : '已取消订阅');
     // Refresh the detail page only if it still shows this album: the user may
@@ -754,7 +754,7 @@ async function loadDetail(site, albumId){
   box.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
 
   try {
-    const a = await api('/api/albums/' + encodeURIComponent(site) + '/' + albumId);
+    const a = await api('/api/albums/' + encodeURIComponent(site) + '/' + encodeURIComponent(albumId));
     if (req !== detailSeq) return;  // the page was left or another album opened
     document.title = `${a.title} - HGXZ`;
     const tags = Array.isArray(a.tags) ? a.tags : [];
@@ -878,7 +878,7 @@ document.getElementById('btn-remove-blocked').addEventListener('click', async ()
 async function syncAlbum(el){
   const site = el.dataset.site, id = el.dataset.id;
   try {
-    await api('/api/sync?site=' + encodeURIComponent(site) + '&album_id=' + id,
+    await api('/api/sync?site=' + encodeURIComponent(site) + '&album_id=' + encodeURIComponent(id),
               {method: 'POST'});
     toast('该专辑同步已开始');
     updateSync({running: true, last_sync: null, last_error: null});
@@ -887,7 +887,7 @@ async function syncAlbum(el){
 async function retryAlbum(el){
   const site = el.dataset.site, id = el.dataset.id;
   try {
-    const r = await api('/api/retry-failed?site=' + encodeURIComponent(site) + '&album_id=' + id,
+    const r = await api('/api/retry-failed?site=' + encodeURIComponent(site) + '&album_id=' + encodeURIComponent(id),
                         {method: 'POST'});
     toast('已重置 ' + r.reset + ' 条失败记录');
     // Do not resurrect a detail page the user left while the request was in
@@ -908,7 +908,7 @@ async function deleteAlbum(el){
   if (!confirm('删除该专辑及其已下载的视频？数据会标记为已删除，前端不再展示。')) return;
   el.disabled = true;
   try {
-    const r = await api(`/api/albums/${encodeURIComponent(site)}/${id}/delete`,
+    const r = await api(`/api/albums/${encodeURIComponent(site)}/${encodeURIComponent(id)}/delete`,
                         {method: 'POST'});
     toast(r.directories ? `已删除，清理 ${r.directories} 个目录` : '已删除');
     if (currentAlbum && currentAlbum.site === site &&

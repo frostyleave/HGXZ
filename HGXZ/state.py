@@ -44,6 +44,8 @@ class StateDB:
           -- Internal autoincrement key: album IDs are only unique per site,
           -- so the site's own ID lives in ``data_id``.
           id INTEGER PRIMARY KEY AUTOINCREMENT,
+          -- Site album ID: numeric on hg-* sites, UUID text on 香蕉短剧.
+          -- INTEGER affinity keeps numeric IDs numeric while UUID text stays text.
           data_id INTEGER NOT NULL,
           category TEXT NOT NULL,
           title TEXT NOT NULL,
@@ -62,6 +64,9 @@ class StateDB:
           -- is skipped by sync and hidden from the WebUI.
           deleted INTEGER NOT NULL DEFAULT 0,
           subscribe INTEGER NOT NULL DEFAULT 0,
+          -- Re-download (洗版) state after an original site takes over a row
+          -- from another site: 0 = none, 1 = pending reset, 2 = in progress.
+          rewash INTEGER NOT NULL DEFAULT 0,
           last_checked_at TEXT,
           last_changed_at TEXT
         );
@@ -90,6 +95,7 @@ class StateDB:
             'updated_at': "TEXT NOT NULL DEFAULT ''",
             'tags': "TEXT NOT NULL DEFAULT ''",
             'deleted': 'INTEGER NOT NULL DEFAULT 0',
+            'rewash': 'INTEGER NOT NULL DEFAULT 0',
         }
         for column, ddl in migrations.items():
             if column not in existing:
@@ -131,7 +137,7 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount
 
-    def upsert_album(self, data_id: int, category: str, title: str,
+    def upsert_album(self, data_id: int | str, category: str, title: str,
                      episode_count: int, ended: bool, directory: str = '',
                      *, site_name: str = '',
                      origin_site: str = '',
@@ -195,7 +201,7 @@ class StateDB:
             self.conn.commit()
             return int(cursor.lastrowid), directory
 
-    def _update_album(self, row: sqlite3.Row, data_id: int, category: str,
+    def _update_album(self, row: sqlite3.Row, data_id: int | str, category: str,
                       title: str, episode_count: int, ended: bool,
                       directory: str, site_name: str, origin_site: str,
                       online_at: str, updated_at: str, tags: str,
@@ -206,19 +212,22 @@ class StateDB:
                    or row['title'] != title)
         # Empty incoming values never erase data learned earlier (the HTML
         # fallback and detail pages may not expose times/tags).
+        # A takeover by the original site marks the album for re-download so
+        # its videos are replaced by the original site's copies.
+        rewash = 1 if identity_changed else int(row['rewash'] or 0)
         self.conn.execute('''
           UPDATE j_albums SET data_id=?, category=?, title=?, episode_count=?,
             ended=?, directory=?, site_name=?, origin_site=?,
-            online_at=?, updated_at=?, tags=?,
+            online_at=?, updated_at=?, tags=?, rewash=?,
             last_checked_at=?, last_changed_at=?
           WHERE id=?
         ''', (data_id, category, title, episode_count, int(ended), directory,
               site_name, origin_site or row['origin_site'],
               online_at or row['online_at'], updated_at or row['updated_at'],
-              tags or row['tags'],
+              tags or row['tags'], rewash,
               now, now if changed else row['last_changed_at'], row['id']))
 
-    def set_subscribe(self, site_name: str, data_id: int, subscribe: bool) -> bool:
+    def set_subscribe(self, site_name: str, data_id: int | str, subscribe: bool) -> bool:
         """Update the local subscription flag; False when the album is unknown."""
         with self._lock:
             cursor = self.conn.execute(
@@ -227,7 +236,7 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount > 0
 
-    def mark_album_deleted(self, site_name: str, data_id: int) -> bool:
+    def mark_album_deleted(self, site_name: str, data_id: int | str) -> bool:
         """Soft-delete an album: keep its row/history, hide it everywhere."""
         with self._lock:
             cursor = self.conn.execute(
@@ -237,7 +246,7 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount > 0
 
-    def set_album_tags(self, site_name: str, data_id: int,
+    def set_album_tags(self, site_name: str, data_id: int | str,
                        tags: list[str]) -> bool:
         """Store tags for an already-known album; False when it is unknown.
 
@@ -252,7 +261,7 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount > 0
 
-    def set_album_directory(self, site_name: str, data_id: int,
+    def set_album_directory(self, site_name: str, data_id: int | str,
                             directory: str) -> None:
         with self._lock:
             self.conn.execute(
@@ -290,7 +299,7 @@ class StateDB:
                 (album_id, episode)).fetchone()
             return row['updated_at'] if row and row['status'] == 'failed' else None
 
-    def album_row(self, site_name: str, data_id: int) -> sqlite3.Row | None:
+    def album_row(self, site_name: str, data_id: int | str) -> sqlite3.Row | None:
         with self._lock:
             return self.conn.execute(
                 'SELECT * FROM j_albums WHERE site_name=? AND data_id=?',
@@ -301,7 +310,30 @@ class StateDB:
             return self.conn.execute(
                 'SELECT * FROM j_albums WHERE id=?', (album_pk,)).fetchone()
 
-    def album_pk(self, site_name: str, data_id: int) -> int | None:
+    def begin_rewash(self, album_pk: int) -> int:
+        """Mark existing done episodes stale and enter rewash state 2.
+
+        Called once when a wash actually starts (the album is subscribed or
+        manually forced), so unsubscribed albums keep their normal done state
+        until the operator chooses to download them.
+        """
+        with self._lock:
+            cursor = self.conn.execute(
+                "UPDATE j_episodes SET status='stale' "
+                "WHERE album_id=? AND status='done'", (int(album_pk),))
+            self.conn.execute(
+                'UPDATE j_albums SET rewash=2 WHERE id=?', (int(album_pk),))
+            self.conn.commit()
+            return cursor.rowcount
+
+    def clear_rewash(self, album_pk: int) -> None:
+        """Leave rewash state once every episode has the new copy."""
+        with self._lock:
+            self.conn.execute(
+                'UPDATE j_albums SET rewash=0 WHERE id=?', (int(album_pk),))
+            self.conn.commit()
+
+    def album_pk(self, site_name: str, data_id: int | str) -> int | None:
         row = self.album_row(site_name, data_id)
         return int(row['id']) if row else None
 
@@ -428,7 +460,7 @@ class StateDB:
         with self._lock:
             return self.conn.execute(query, params).fetchone()['c']
 
-    def album_with_episodes(self, site_name: str, data_id: int) -> dict | None:
+    def album_with_episodes(self, site_name: str, data_id: int | str) -> dict | None:
         album = self.album_row(site_name, data_id)
         if not album or album['deleted'] or self._row_blocked(album):
             return None
@@ -519,7 +551,7 @@ class StateDB:
             }
 
     def albums_with_failed(self, site_name: str | None = None,
-                           data_id: int | None = None) -> list[dict]:
+                           data_id: int | str | None = None) -> list[dict]:
         """Albums that currently have at least one failed episode.
 
         ``site_name``/``data_id`` narrow the result to one album; the WebUI
@@ -552,7 +584,7 @@ class StateDB:
             return [dict(row) for row in self.conn.execute(query, params)]
 
     def reset_failed(self, site_name: str | None = None,
-                     data_id: int | None = None) -> int:
+                     data_id: int | str | None = None) -> int:
         """Drop failed episode rows; site/data_id narrow it to one album."""
         clauses = ["status='failed'"]
         params: list = []

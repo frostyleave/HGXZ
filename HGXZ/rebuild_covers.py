@@ -7,11 +7,12 @@ import os
 import re
 from pathlib import Path
 
+from .core import normalize_data_id
 from .cover import valid_cover
 from .sites import IAiShortVideoSite, create_sites
 
 LOG = logging.getLogger('HGXZ')
-PATTERN = re.compile(r'\[([A-Za-z0-9_-]+)-(\d+)\]$')
+PATTERN = re.compile(r'\[([A-Za-z0-9_]+)-([A-Za-z0-9_-]+)\]$')
 
 
 def rebuild(root: Path, sites: list[IAiShortVideoSite]) -> dict:
@@ -35,7 +36,7 @@ def rebuild(root: Path, sites: list[IAiShortVideoSite]) -> dict:
         if valid_cover(poster):
             result['valid'] += 1
             continue
-        album_id = int(match.group(2))
+        album_id = normalize_data_id(match.group(2))
         try:
             source = site.save_cover(album_id, poster)
             result['rebuilt'] += 1
