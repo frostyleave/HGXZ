@@ -136,17 +136,19 @@ def create_app() -> FastAPI:
     ):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        filters = dict(category=category, site=site, status=status,
-                       search=search, origin=origin, subscribe=subscribe)
+        filters = dict(category=category, status=status, search=search,
+                       origin=origin, subscribe=subscribe)
         descending = (direction or 'desc').strip().lower() != 'asc'
         if page is None:
             # Unpaginated form kept for the dashboard aggregates.
-            return _state_db.all_albums(order=order, descending=descending,
-                                        **filters)
-        total = _state_db.count_albums(**filters)
-        items = _state_db.all_albums(order=order, descending=descending,
-                                     limit=page_size,
-                                     offset=(page - 1) * page_size, **filters)
+            return _state_db.all_albums_site(site=site, order=order,
+                                             descending=descending, **filters)
+        total = _state_db.count_albums_site(site=site, **filters)
+        items = _state_db.all_albums_site(site=site, order=order,
+                                          descending=descending,
+                                          limit=page_size,
+                                          offset=(page - 1) * page_size,
+                                          **filters)
         return {'items': items, 'total': total, 'page': page,
                 'page_size': page_size,
                 'pages': max(1, (total + page_size - 1) // page_size)}

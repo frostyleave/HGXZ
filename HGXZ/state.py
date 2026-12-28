@@ -137,7 +137,7 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount
 
-    def upsert_album(self, data_id: int | str, category: str, title: str,
+    def upsert_album(self, data_id: int, category: str, title: str,
                      episode_count: int, ended: bool, directory: str = '',
                      *, site_name: str = '',
                      origin_site: str = '',
@@ -246,7 +246,7 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount > 0
 
-    def set_album_tags(self, site_name: str, data_id: int | str,
+    def set_album_tags(self, site_name: str, data_id: int,
                        tags: list[str]) -> bool:
         """Store tags for an already-known album; False when it is unknown.
 
@@ -398,17 +398,13 @@ class StateDB:
 
     def _album_where(self, category: str | None, status: str | None,
                      search: str | None, origin: str | None,
-                     subscribe: bool | None = None,
-                     site: str | None = None) -> tuple[str, list]:
+                     subscribe: bool | None = None) -> tuple[str, list]:
         """Shared WHERE clause for the WebUI album list and its count."""
         where = ['1=1', 'a.deleted = 0']
         params: list = []
         blocked_sql, blocked_params = self._blocked_clause('a')
         where.append(blocked_sql)
         params.extend(blocked_params)
-        if site:
-            where.append('a.site_name = ?')
-            params.append(site)
         if category:
             where.append('a.category = ?')
             params.append(category)
@@ -437,13 +433,12 @@ class StateDB:
                    search: str | None = None,
                    origin: str | None = None,
                    subscribe: bool | None = None,
-                   site: str | None = None,
                    order: str = 'auto',
                    descending: bool = True,
                    limit: int | None = None,
                    offset: int = 0) -> list[dict]:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe, site)
+                                          subscribe)
         order_sql = self._album_order(order, descending)
         query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
                  'COALESCE(e.failed_count, 0) AS failed_count'
@@ -458,10 +453,9 @@ class StateDB:
                      status: str | None = None,
                      search: str | None = None,
                      origin: str | None = None,
-                     subscribe: bool | None = None,
-                     site: str | None = None) -> int:
+                     subscribe: bool | None = None) -> int:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe, site)
+                                          subscribe)
         query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
         with self._lock:
             return self.conn.execute(query, params).fetchone()['c']
@@ -609,6 +603,48 @@ class StateDB:
                 'DELETE FROM j_episodes WHERE ' + ' AND '.join(clauses), params)
             self.conn.commit()
             return cur.rowcount
+
+    def _album_where_site(self, site: str | None,
+                          filters: dict) -> tuple[str, list]:
+        """Build the shared WHERE clause and append the site filter."""
+        extra = {'deleted': filters['deleted']} if 'deleted' in filters else {}
+        where, params = self._album_where(
+            filters.get('category'), filters.get('status'),
+            filters.get('search'), filters.get('origin'),
+            filters.get('subscribe'), **extra)
+        if site:
+            where += ' AND a.site_name = ?'
+            params = [*params, site]
+        return where, params
+
+    def all_albums_site(self, *, site: str | None = None,
+                        order: str = 'auto', descending: bool = True,
+                        limit: int | None = None, offset: int = 0,
+                        **filters) -> list[dict]:
+        """Like :meth:`all_albums`, adding an optional site_name filter."""
+        if not site:
+            return self.all_albums(order=order, descending=descending,
+                                   limit=limit, offset=offset, **filters)
+        where, params = self._album_where_site(site, filters)
+        order_sql = self._album_order(order, descending)
+        query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
+                 'COALESCE(e.failed_count, 0) AS failed_count'
+                 + self._ALBUM_FROM + f' WHERE {where} ORDER BY {order_sql}')
+        if limit is not None:
+            query += ' LIMIT ? OFFSET ?'
+            params += [int(limit), max(0, int(offset))]
+        with self._lock:
+            return [dict(row) for row in self.conn.execute(query, params)]
+
+    def count_albums_site(self, *, site: str | None = None,
+                          **filters) -> int:
+        """Like :meth:`count_albums`, adding an optional site_name filter."""
+        if not site:
+            return self.count_albums(**filters)
+        where, params = self._album_where_site(site, filters)
+        query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
+        with self._lock:
+            return self.conn.execute(query, params).fetchone()['c']
 
     def close(self) -> None:
         with self._lock:
