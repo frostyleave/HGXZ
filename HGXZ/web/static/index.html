@@ -305,6 +305,7 @@ button{font-family:inherit}
         <div class="search-wrap">
           <input type="text" class="input" id="filter-search" placeholder="搜索剧名…">
         </div>
+        <select class="select" id="filter-site"><option value="">全部站点</option></select>
         <select class="select" id="filter-category"><option value="">全部分类</option></select>
         <select class="select" id="filter-status">
           <option value="">全部状态</option>
@@ -518,6 +519,11 @@ async function loadDashboard(){
     sel.innerHTML = '<option value="">全部分类</option>' +
       (d.categories || []).map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
     sel.value = cur;
+    const siteSel = document.getElementById('filter-site');
+    const curSite = siteSel.value;
+    siteSel.innerHTML = '<option value="">全部站点</option>' +
+      (d.sites || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+    siteSel.value = curSite;
     await loadCategoryStats(d.categories || []);
     await loadRecent();
   } catch(e) { toast('仪表盘加载失败：' + e.message, true); }
@@ -583,6 +589,7 @@ function updateSync(sync){
 document.getElementById('filter-search').addEventListener('input', () => {
   clearTimeout(debounceTimer); debounceTimer = setTimeout(() => loadAlbums(1), 280);
 });
+document.getElementById('filter-site').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-category').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-status').addEventListener('change', () => loadAlbums(1));
 document.getElementById('filter-origin').addEventListener('change', () => loadAlbums(1));
@@ -649,11 +656,13 @@ async function loadAlbums(page){
   if (!page) page = albumPage || 1;
   const params = new URLSearchParams();
   const cat = document.getElementById('filter-category').value;
+  const site = document.getElementById('filter-site').value;
   const status = document.getElementById('filter-status').value;
   const origin = document.getElementById('filter-origin').value;
   const subscribe = document.getElementById('filter-subscribe').value;
   const order = document.getElementById('filter-sort').value;
   const search = document.getElementById('filter-search').value.trim();
+  if (site) params.set('site', site);
   if (cat) params.set('category', cat);
   if (status) params.set('status', status);
   if (origin) params.set('origin', origin);

@@ -1081,9 +1081,9 @@ def main() -> int:
     parser.add_argument('--config', default='/config/config.json')
     parser.add_argument('--metadata-only', action='store_true')
     parser.add_argument('--only-id', type=str,
-                        help='站点内专辑 ID（数字或 UUID）')
+                        help='站点内专辑 ID（数字、UUID 或站点内字符串 ID）')
     parser.add_argument('--only-site',
-                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub / xiangjiao）')
+                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub / xiangjiao / huangdou）')
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')

@@ -121,6 +121,7 @@ def create_app() -> FastAPI:
     @app.get('/api/albums')
     async def albums(
         category: str | None = Query(None),
+        site: str | None = Query(None),
         status: str | None = Query(None),
         search: str | None = Query(None),
         origin: str | None = Query(None),
@@ -135,8 +136,8 @@ def create_app() -> FastAPI:
     ):
         if not _state_db:
             return JSONResponse({'error': 'not ready'}, 503)
-        filters = dict(category=category, status=status, search=search,
-                       origin=origin, subscribe=subscribe)
+        filters = dict(category=category, site=site, status=status,
+                       search=search, origin=origin, subscribe=subscribe)
         descending = (direction or 'desc').strip().lower() != 'asc'
         if page is None:
             # Unpaginated form kept for the dashboard aggregates.

@@ -398,13 +398,17 @@ class StateDB:
 
     def _album_where(self, category: str | None, status: str | None,
                      search: str | None, origin: str | None,
-                     subscribe: bool | None = None) -> tuple[str, list]:
+                     subscribe: bool | None = None,
+                     site: str | None = None) -> tuple[str, list]:
         """Shared WHERE clause for the WebUI album list and its count."""
         where = ['1=1', 'a.deleted = 0']
         params: list = []
         blocked_sql, blocked_params = self._blocked_clause('a')
         where.append(blocked_sql)
         params.extend(blocked_params)
+        if site:
+            where.append('a.site_name = ?')
+            params.append(site)
         if category:
             where.append('a.category = ?')
             params.append(category)
@@ -433,12 +437,13 @@ class StateDB:
                    search: str | None = None,
                    origin: str | None = None,
                    subscribe: bool | None = None,
+                   site: str | None = None,
                    order: str = 'auto',
                    descending: bool = True,
                    limit: int | None = None,
                    offset: int = 0) -> list[dict]:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe)
+                                          subscribe, site)
         order_sql = self._album_order(order, descending)
         query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
                  'COALESCE(e.failed_count, 0) AS failed_count'
@@ -453,9 +458,10 @@ class StateDB:
                      status: str | None = None,
                      search: str | None = None,
                      origin: str | None = None,
-                     subscribe: bool | None = None) -> int:
+                     subscribe: bool | None = None,
+                     site: str | None = None) -> int:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe)
+                                          subscribe, site)
         query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
         with self._lock:
             return self.conn.execute(query, params).fetchone()['c']
@@ -517,6 +523,9 @@ class StateDB:
             categories = [row['category'] for row in self.conn.execute(
                 f'SELECT DISTINCT category FROM j_albums WHERE {blocked} '
                 f'AND deleted=0 ORDER BY category', blocked_params)]
+            sites = [row['site_name'] for row in self.conn.execute(
+                f'SELECT DISTINCT site_name FROM j_albums WHERE {blocked} '
+                f'AND deleted=0 ORDER BY site_name', blocked_params)]
             subscribed = self.conn.execute(
                 f'SELECT COUNT(*) AS c FROM j_albums WHERE subscribe=1 '
                 f'AND {blocked} AND deleted=0', blocked_params).fetchone()['c']
@@ -530,6 +539,7 @@ class StateDB:
                 'complete_albums': complete,
                 'downloaded_bytes': bytes_total,
                 'categories': categories,
+                'sites': sites,
             }
 
     def episode_stats(self, album_id: int) -> dict:
