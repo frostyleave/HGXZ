@@ -36,6 +36,10 @@ class AlbumRef:
     album: Album | None = None
 
 
+class EpisodeLockedError(RuntimeError):
+    """Episode requires payment/login and cannot be downloaded right now."""
+
+
 class IAiShortVideoSite(ABC):
     """Contract between the sync pipeline and one AI short-video site.
 
@@ -119,3 +123,11 @@ class IAiShortVideoSite(ABC):
                          *, minimum_duration: float = 3.0,
                          timeout: float | None = 1800.0) -> dict:
         """Download one episode into ``destination`` and return media info."""
+
+    def locked_episodes(self, album_id: int | str) -> dict[int, str]:
+        """Map episode number -> reason for episodes requiring payment/login.
+
+        The pipeline uses this to skip locked episodes before trying to
+        download them (and to clear stale failure records for them).
+        """
+        return {}

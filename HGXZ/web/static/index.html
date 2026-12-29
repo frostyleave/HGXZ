@@ -780,8 +780,10 @@ async function loadDetail(site, albumId){
     for (let i = 1; i <= total; i++) {
       const e = epMap[i];
       const status = e ? e.status : 'missing';
-      const cls = status === 'done' ? 'tag-done' : status === 'failed' ? 'tag-failed' : 'tag-ongoing';
-      const label = status === 'done' ? '已下载' : status === 'failed' ? '失败' : '等待';
+      const cls = status === 'done' ? 'tag-done' : status === 'failed' ? 'tag-failed'
+                : status === 'locked' ? 'tag-mute' : 'tag-ongoing';
+      const label = status === 'done' ? '已下载' : status === 'failed' ? '失败'
+                  : status === 'locked' ? '需购买' : '等待';
       epHtml += `<div class="ep">
         <span class="ep-num">第 ${i} 集</span>
         <span style="display:flex;gap:8px;align-items:center;min-width:0">

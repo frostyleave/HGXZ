@@ -1,6 +1,6 @@
 # 🍊 HGXZ - 黄果下载
 
-自动下载黄果短剧 / 51短剧 / 香蕉短剧 / 黄豆短剧视频到指定目录，带 WebUI 管理界面。所有已注册站点每次任务都会运行；先完成全部站点的专辑元数据，再统一下载视频。
+自动下载黄果短剧 / 51短剧 / 香蕉短剧视频到指定目录，带 WebUI 管理界面。所有已注册站点每次任务都会运行；先完成全部站点的专辑元数据，再统一下载视频。
 
 支持增量同步、失败重试、已有视频扫描识别，SQLite 记录下载状态。生成 Emby / Jellyfin 兼容的目录结构与 NFO 元数据。
 
@@ -170,8 +170,6 @@ python -m HGXZ.cli --config /config/config.json
 python -m HGXZ.cli --config /config/config.json --only-site huangguo --only-id 12345
 # 香蕉短剧的专辑 ID 是 UUID
 python -m HGXZ.cli --config /config/config.json --only-site xiangjiao --only-id 8e36d897-7880-4acc-b3d2-cd7428e8f4a2
-# 黄豆短剧的专辑 ID 是站点内字符串 ID
-python -m HGXZ.cli --config /config/config.json --only-site huangdou --only-id b9821ca998b291c2
 # 不指定 --only-site 时依次尝试所有站点，第一个解析成功的站点生效
 python -m HGXZ.cli --config /config/config.json --only-id 12345
 
@@ -256,7 +254,7 @@ docker exec HGXZ python -m HGXZ.cli --config /config/config.json --scan-existing
 
 在 Emby 中将 `/mnt/user/QTZL/黄果` 添加为**节目（电视节目）**类型的媒体库即可直接识别展示。
 
-> 目录名使用 `[站点-专辑ID]` 后缀作为唯一标识（如 `[huangguo-12345]`、`[51hub-12345]`、`[xiangjiao-8e36d897-...]`、`[huangdou-b9821ca998b291c2]`）。各站点的专辑 ID 相互独立（黄果/51短剧为数字，香蕉短剧为 UUID，黄豆短剧为站点内字符串 ID），程序按「站点 + 站点内 ID」识别专辑；站点改标题时会沿用状态库中记录的目录，不会产生重复目录。不同站点出现同名专辑时只保留一条记录：新数据非本站原创则忽略，是本站原创则接管已有记录（保留已下载文件与目录）。
+> 目录名使用 `[站点-专辑ID]` 后缀作为唯一标识（如 `[huangguo-12345]`、`[51hub-12345]`、`[xiangjiao-8e36d897-...]`）。各站点的专辑 ID 相互独立（黄果/51短剧为数字，香蕉短剧为 UUID），程序按「站点 + 站点内 ID」识别专辑；站点改标题时会沿用状态库中记录的目录，不会产生重复目录。不同站点出现同名专辑时只保留一条记录：新数据非本站原创则忽略，是本站原创则接管已有记录（保留已下载文件与目录）。
 
 ---
 

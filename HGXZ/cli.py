@@ -27,10 +27,28 @@ from .core import (
 )
 from .cover import valid_cover
 from .download import probe_media, validate_media
-from .sites import AlbumRef, Category, IAiShortVideoSite, create_sites
+from .sites import (AlbumRef, Category, EpisodeLockedError,
+                    IAiShortVideoSite, create_sites)
 from .state import StateDB
 
 LOG = logging.getLogger('HGXZ')
+
+
+def _format_episode_ranges(numbers: list[int]) -> str:
+    """Compress sorted episode numbers into compact ranges (e.g. 2-5, 8)."""
+    parts: list[str] = []
+    start = prev = None
+    for number in sorted(set(numbers)):
+        if start is None:
+            start = prev = number
+        elif number == prev + 1:
+            prev = number
+        else:
+            parts.append(str(start) if start == prev else f'{start}-{prev}')
+            start = prev = number
+    if start is not None:
+        parts.append(str(start) if start == prev else f'{start}-{prev}')
+    return ', '.join(parts)
 
 
 class Archiver:
@@ -698,6 +716,12 @@ class Archiver:
                     LOG.info('album=%s 封面缺失，开始获取', album.id)
                     self._sync_cover(site, album, poster)
                 show_files_done = True
+        locked_episodes: list[int] = []
+        locked_reasons: dict[int, str] = {}
+        try:
+            locked_reasons = site.locked_episodes(album.id) or {}
+        except Exception as exc:
+            LOG.debug('album=%s 预取锁定集信息失败: %s', album.id, exc)
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
@@ -743,6 +767,10 @@ class Archiver:
                 except Exception as exc:
                     LOG.warning('album=%s ep=%s 已有文件探测失败，将重新下载: %s',
                                 album.id, number, exc)
+            if number in locked_reasons:
+                self.state.mark_episode(album_pk, number, str(video), 'locked')
+                locked_episodes.append(number)
+                continue
             if not force:
                 failed_at = self.state.episode_failed_at(album_pk, number)
                 if failed_at:
@@ -758,6 +786,7 @@ class Archiver:
             LOG.info('album=%s [%s] 第 %d/%d 集 开始下载...', album.id, album.title, number, limit)
             last = None
             succeeded = False
+            locked = False
             for attempt in range(1, self.retries + 1):
                 try:
                     info = site.download_episode(
@@ -785,6 +814,12 @@ class Archiver:
                     LOG.info('album=%s [%s] 第 %d/%d 集 下载完成 (时长 %.0f秒, 大小 %.1fMB)',
                              album.id, album.title, number, limit, info.get('duration', 0), size_mb)
                     break
+                except EpisodeLockedError as exc:
+                    locked = True
+                    last = exc
+                    LOG.debug('album=%s ep=%s 需购买/登录，跳过: %s',
+                              album.id, number, exc)
+                    break
                 except Exception as exc:
                     last = exc
                     err_msg = str(exc).lower()
@@ -804,6 +839,10 @@ class Archiver:
                         LOG.info('album=%s ep=%s 将在 %d 秒后重试 (%d/%d)',
                                  album.id, number, delay, attempt + 1, self.retries)
                         time.sleep(delay)
+            if locked:
+                self.state.mark_episode(album_pk, number, str(video), 'locked')
+                locked_episodes.append(number)
+                continue
             if not succeeded:
                 # Recorded even for permanent failures so the cooldown applies,
                 # the WebUI shows the episode as failed, and later syncs do not
@@ -812,6 +851,10 @@ class Archiver:
                 failed_episodes.append(number)
                 LOG.error('album=%s ep=%s giving up after %s attempt(s): %s',
                           album.id, number, attempt, last)
+        if locked_episodes:
+            LOG.info('album=%s [%s] 跳过 %d 集需购买/登录: %s',
+                     album.id, album.title, len(locked_episodes),
+                     _format_episode_ranges(locked_episodes))
         if pre_existing:
             # An album folder that already carries tvshow.nfo has content from
             # an earlier run: refresh its show files so a Continuing -> Ended
@@ -1083,7 +1126,7 @@ def main() -> int:
     parser.add_argument('--only-id', type=str,
                         help='站点内专辑 ID（数字、UUID 或站点内字符串 ID）')
     parser.add_argument('--only-site',
-                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub / xiangjiao / huangdou）')
+                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub / xiangjiao）')
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')

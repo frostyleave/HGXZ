@@ -15,7 +15,7 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 from ..core import Album
 from ..cover import write_image
 from ..download import download_hls
-from .base import AlbumRef, Category, IAiShortVideoSite
+from .base import AlbumRef, Category, EpisodeLockedError, IAiShortVideoSite
 from .hg.client import HgClient
 
 LOG = logging.getLogger(__name__)
@@ -543,6 +543,15 @@ class XiangJiaoAI(IAiShortVideoSite):
             return manifest
         raise RuntimeError('playback session failed')
 
+    def locked_episodes(self, album_id: int | str) -> dict[int, str]:
+        locked: dict[int, str] = {}
+        for number, row in self._episodes(album_id).items():
+            commerce = row.get('commerce') or {}
+            if commerce.get('can_play') is False:
+                reason = str(commerce.get('reason') or 'purchase_required').strip()
+                locked[number] = reason
+        return locked
+
     def download_episode(self, album_id: int | str, episode: int,
                          destination: Path, *,
                          minimum_duration: float = 3.0,
@@ -555,8 +564,8 @@ class XiangJiaoAI(IAiShortVideoSite):
         commerce = row.get('commerce') or {}
         if commerce.get('can_play') is False:
             reason = str(commerce.get('reason') or 'purchase_required').strip()
-            raise RuntimeError(
-                f'403 PAYMENT_REQUIRED episode {episode} is locked ({reason})')
+            raise EpisodeLockedError(
+                f'episode {episode} is locked ({reason})')
         episode_id = str(row.get('id') or '').strip()
         if not episode_id:
             raise RuntimeError(
