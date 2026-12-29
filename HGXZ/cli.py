@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -15,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .core import (
+    ALBUM_DIR_RE,
     Album,
     DEFAULT_BLOCKED_TAGS,
     Episode,
@@ -51,6 +53,99 @@ def _format_episode_ranges(numbers: list[int]) -> str:
     return ', '.join(parts)
 
 
+def _normalize_title(value: str) -> str:
+    return re.sub(r'\s+', '', str(value or '')).casefold()
+
+
+class DuplicateEpisodeError(RuntimeError):
+    """The downloaded file is byte-identical to a different episode's file."""
+
+
+class _EpisodeDuplicates:
+    """Finds episodes whose files are byte-identical to another episode's.
+
+    A mirror that ignores the episode parameter answers every request with the
+    same manifest, so the same video gets written under every episode name and
+    the album silently ends up holding N copies of one episode.  File sizes are
+    compared first because that is free; a hash is only read when two episodes
+    share a byte count, so the check costs almost nothing on a healthy album.
+    """
+
+    def __init__(self) -> None:
+        self._sizes: dict[int, int] = {}
+        self._paths: dict[int, Path] = {}
+        self._digests: dict[int, str] = {}
+
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        """MD5 of a video file, read in chunks to stay memory-flat."""
+        digest = hashlib.md5()
+        with path.open('rb') as handle:
+            while True:
+                chunk = handle.read(1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def record(self, number: int, path: Path) -> None:
+        """Treat ``path`` as the file standing for episode ``number``."""
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            LOG.warning('无法记录第 %s 集文件大小 %s: %s', number, path.name, exc)
+            return
+        self._sizes[number] = size
+        self._paths[number] = path
+
+    def owner(self, path: Path) -> int | None:
+        """Episode number that recorded ``path``, if any."""
+        for number, known in self._paths.items():
+            if known == path:
+                return number
+        return None
+
+    def forget(self, number: int) -> None:
+        """Stop treating any file as standing for episode ``number``."""
+        self._sizes.pop(number, None)
+        self._paths.pop(number, None)
+        self._digests.pop(number, None)
+
+    def _digest_of(self, number: int) -> str | None:
+        cached = self._digests.get(number)
+        if cached is not None:
+            return cached
+        path = self._paths.get(number)
+        if path is None:
+            return None
+        try:
+            cached = self._file_digest(path)
+        except OSError as exc:
+            LOG.warning('无法校验第 %s 集内容 %s: %s', number, path.name, exc)
+            return None
+        self._digests[number] = cached
+        return cached
+
+    def duplicate_of(self, path: Path) -> int | None:
+        """Episode number whose recorded file is byte-identical to ``path``."""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        candidates = [n for n, known in self._sizes.items() if known == size]
+        if not candidates:
+            return None
+        # Sharing a byte count is suggestive but not proof, so confirm it.
+        try:
+            digest = self._file_digest(path)
+        except OSError:
+            return None
+        for number in candidates:
+            if self._digest_of(number) == digest:
+                return number
+        return None
+
+
 class Archiver:
     def __init__(self, config: dict):
         self.config = config
@@ -73,6 +168,8 @@ class Archiver:
             LOG.warning('filter.blocked_tags 配置格式无效，使用默认值: %r', raw_blocked)
             self.blocked_tags = list(DEFAULT_BLOCKED_TAGS)
         self.state = StateDB(db_path, self.blocked_tags)
+        self.state.registered_sites = {site.name for site in self.sites}
+        self._refreshed_sites: set[str] = set()
         # Display info (JSON + poster) for albums that have no media folder
         # yet lives next to the state DB instead of inside the media root, so
         # Emby never sees empty shells.
@@ -104,6 +201,7 @@ class Archiver:
         for site in self.sites:
             try:
                 site.refresh()
+                self._refreshed_sites.add(site.name)
             except Exception as exc:
                 LOG.exception('站点 %s 线路解析失败，跳过本站点: %s', site.name, exc)
                 continue
@@ -143,28 +241,87 @@ class Archiver:
         for site in targets:
             try:
                 site.refresh()
+                self._refreshed_sites.add(site.name)
             except Exception as exc:
                 LOG.exception('站点 %s 线路解析失败，跳过本站点: %s', site.name, exc)
                 continue
             yield site, [AlbumRef(only_id)], site.categories[0]
 
-    def _album_dir(self, album: Album, category: Category, stored: str = '') -> Path:
-        """Resolve the album folder, preferring the path already in the DB.
+    def _relocate_album_dir(self, album: Album, category: Category,
+                            album_pk: int, stored_dir: str) -> Path:
+        """Move an album folder when its identity changed (site takeover).
 
-        A title change on the site must not strand the old folder (and
-        duplicate the album in Emby); only paths that still exist inside the
-        current media root and library are trusted.
+        Keeps existing videos in the same folder; updates recorded episode
+        paths after the move so done episodes stay valid.
         """
-        library = sanitize_filename(category.library)
-        if stored:
-            stored_path = Path(stored)
+        expected = (self.root / sanitize_filename(category.library)
+                    / f'{sanitize_filename(album.title)} [{album.site_name}-{album.id}]')
+        if not stored_dir:
+            return expected
+        stored = Path(stored_dir)
+        try:
+            inside = stored.is_dir() and stored.is_relative_to(self.root)
+        except (OSError, ValueError):
+            inside = False
+        if not inside:
+            return expected
+        if stored == expected:
+            return stored
+        match = ALBUM_DIR_RE.match(stored.name)
+        same_identity = bool(
+            match and match.group(2) == album.site_name
+            and str(normalize_data_id(match.group(3))) == str(album.id))
+        if same_identity and stored.parent.name == sanitize_filename(category.library):
+            return stored
+        if expected.exists():
+            # Merge the old folder into the existing target folder so the
+            # directory name still matches the new site identity.
             try:
-                if (stored_path.is_dir() and stored_path.is_relative_to(self.root)
-                        and stored_path.parent.name == library):
-                    return stored_path
-            except OSError:
-                pass
-        return self.root / library / f'{sanitize_filename(album.title)} [{album.site_name}-{album.id}]'
+                for src in list(stored.rglob('*')):
+                    if src.is_dir():
+                        continue
+                    rel = src.relative_to(stored)
+                    dst = expected / rel
+                    if dst.exists():
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dst))
+                self.state.rewrite_episode_paths(album_pk, stored, expected)
+                self.state.set_album_directory(album.site_name, album.id, str(expected))
+                for d in sorted([p for p in stored.rglob('*') if p.is_dir()],
+                                reverse=True):
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+                try:
+                    stored.rmdir()
+                except OSError:
+                    pass
+                LOG.info('album=%s 目录已合并到已存在目标: %s -> %s',
+                         album.id, stored, expected)
+                return expected
+            except OSError as exc:
+                LOG.warning('album=%s 目录合并失败 %s -> %s: %s',
+                            album.id, stored, expected, exc)
+                return stored
+        try:
+            expected.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(stored), str(expected))
+            self.state.rewrite_episode_paths(album_pk, stored, expected)
+            self.state.set_album_directory(album.site_name, album.id, str(expected))
+            parent = stored.parent
+            if parent.is_dir() and parent != self.root and not any(parent.iterdir()):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+            LOG.info('album=%s 目录已迁移: %s -> %s', album.id, stored, expected)
+            return expected
+        except OSError as exc:
+            LOG.warning('album=%s 目录迁移失败 %s -> %s: %s',
+                        album.id, stored, expected, exc)
+            return stored
 
     def _complete_and_fresh(self, site_name: str, data_id: int | str) -> bool:
         row = self.state.album_row(site_name, data_id)
@@ -296,7 +453,7 @@ class Archiver:
             return {'album_id': album.id, 'skipped': True,
                     'reason': 'duplicate_title'}, None, None
         album_pk, stored_dir = resolved
-        album_dir = self._album_dir(album, category, stored_dir)
+        album_dir = self._relocate_album_dir(album, category, album_pk, stored_dir)
         if str(album_dir) != stored_dir:
             self.state.set_album_directory(album.site_name, album.id, str(album_dir))
         LOG.debug('album=%s pk=%s 目录: %s', album.id, album_pk, album_dir)
@@ -606,6 +763,29 @@ class Archiver:
                  site_name, data_id, row['title'], directories)
         return {'albums': 1, 'directories': directories}
 
+    def undelete_album(self, site_name: str, data_id: int | str, *,
+                       subscribe: bool = False) -> dict | None:
+        """Undo a soft-delete: bring the album back to list/sync flows.
+
+        The delete flow removed the media folder and the display sidecar, so
+        a restored album starts without files: its episode rows are dropped
+        (their paths no longer exist) and the subscription flag is reset per
+        the caller's choice.  The next manual sync ("同步此专辑") re-fetches
+        metadata from the site and re-downloads the episodes as subscribed.
+        """
+        row = self.state.album_row(site_name, data_id)
+        if not row or not int(row['deleted'] or 0):
+            return None
+        album_pk = int(row['id'])
+        self.state.mark_album_undeleted(site_name, data_id,
+                                        subscribe=subscribe)
+        episodes = self.state.delete_episodes(album_pk)
+        LOG.info('已恢复专辑: %s-%s [%s]，清除过期剧集记录 %d 条，订阅=%s',
+                 site_name, data_id, row['title'], episodes,
+                 '是' if subscribe else '否')
+        return {'albums': 1, 'episodes_cleared': episodes,
+                'subscribe': bool(subscribe)}
+
     def settle_display_files(self, site: IAiShortVideoSite, album: Album,
                              album_pk: int, album_dir: Path,
                              done: int) -> None:
@@ -722,6 +902,13 @@ class Archiver:
             locked_reasons = site.locked_episodes(album.id) or {}
         except Exception as exc:
             LOG.debug('album=%s 预取锁定集信息失败: %s', album.id, exc)
+        # Every file this album holds, so a second episode holding a copy of the
+        # same video is noticed instead of being reported as complete.
+        seen_content = _EpisodeDuplicates()
+        # Episodes whose stored file turned out to be a copy of another one.
+        # They are re-fetched in this run, so the failure cooldown written for
+        # them must not block the retry it just caused.
+        redownloading: set[int] = set()
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
@@ -730,13 +917,38 @@ class Archiver:
                 # longer matches the one derived from the current title; keep
                 # the sidecar next to the video it actually describes.
                 recorded = self._recorded_video_path(album_pk, number) or video
-                if not recorded.with_suffix('.nfo').exists():
-                    ensure_show_files()
-                    write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
-                                      studio=site.studio)
-                done += 1
-                LOG.debug('album=%s ep=%s 已下载，跳过 (%s)', album.id, number, recorded.name)
-                continue
+                # A duplicate written by an earlier run is stored as done, so it
+                # has to be checked here too or it would never be replaced.
+                twin = seen_content.duplicate_of(recorded)
+                seen_content.record(number, recorded)
+                if twin is None:
+                    if not recorded.with_suffix('.nfo').exists():
+                        ensure_show_files()
+                        write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
+                                          studio=site.studio)
+                    done += 1
+                    LOG.debug('album=%s ep=%s 已下载，跳过 (%s)', album.id, number, recorded.name)
+                    continue
+                if seen_content.owner(recorded) != number:
+                    # Another episode records this same path, so removing it
+                    # would take that episode's video away too.  Leave it in
+                    # place rather than trading one wrong episode for two.
+                    LOG.info('album=%s ep=%s 文件与第 %s 集共用，保留原文件',
+                             album.id, number, twin)
+                    if not recorded.with_suffix('.nfo').exists():
+                        ensure_show_files()
+                        write_episode_nfo(recorded.with_suffix('.nfo'), album, ep,
+                                          studio=site.studio)
+                    done += 1
+                    continue
+                self.state.mark_episode(album_pk, number, str(recorded), 'failed')
+                redownloading.add(number)
+                LOG.warning('album=%s ep=%s 已记录文件与第 %s 集内容相同，将重新下载',
+                            album.id, number, twin)
+                # Drop the copy so the download below fetches the real episode.
+                for stale in (recorded, recorded.with_suffix('.nfo')):
+                    stale.unlink(missing_ok=True)
+                seen_content.forget(number)
             # A rename on the site must not trigger a re-download of episodes
             # that are already sitting in this folder under the old name.
             existing = self._find_episode_video(season_dir, number)
@@ -752,18 +964,28 @@ class Archiver:
                 try:
                     info = probe_media(existing)
                     if validate_media(info, self.minimum_duration):
-                        self.state.mark_episode(album_pk, number, str(existing), 'done',
-                                                info.get('size', 0))
-                        if not existing.with_suffix('.nfo').exists():
-                            ensure_show_files()
-                            write_episode_nfo(existing.with_suffix('.nfo'), album,
-                                              ep, studio=site.studio)
-                        done += 1
-                        LOG.info('album=%s ep=%s 已有文件有效，跳过下载 (%.0f 秒)',
-                                 album.id, number, info.get('duration', 0))
-                        continue
-                    LOG.warning('album=%s ep=%s 已有文件时长/轨道无效，将重新下载: %s',
-                                album.id, number, info)
+                        twin = seen_content.duplicate_of(existing)
+                        if twin is None:
+                            seen_content.record(number, existing)
+                            self.state.mark_episode(album_pk, number, str(existing), 'done',
+                                                    info.get('size', 0))
+                            if not existing.with_suffix('.nfo').exists():
+                                ensure_show_files()
+                                write_episode_nfo(existing.with_suffix('.nfo'), album,
+                                                  ep, studio=site.studio)
+                            done += 1
+                            LOG.info('album=%s ep=%s 已有文件有效，跳过下载 (%.0f 秒)',
+                                     album.id, number, info.get('duration', 0))
+                            continue
+                        # Adopting it would leave two episodes holding the same
+                        # video, so it is replaced by a fresh download instead.
+                        if existing != video:
+                            old_file = existing
+                        LOG.warning('album=%s ep=%s 已有文件与第 %s 集内容相同，将重新下载: %s',
+                                    album.id, number, twin, existing.name)
+                    else:
+                        LOG.warning('album=%s ep=%s 已有文件时长/轨道无效，将重新下载: %s',
+                                    album.id, number, info)
                 except Exception as exc:
                     LOG.warning('album=%s ep=%s 已有文件探测失败，将重新下载: %s',
                                 album.id, number, exc)
@@ -771,7 +993,7 @@ class Archiver:
                 self.state.mark_episode(album_pk, number, str(video), 'locked')
                 locked_episodes.append(number)
                 continue
-            if not force:
+            if not force and number not in redownloading:
                 failed_at = self.state.episode_failed_at(album_pk, number)
                 if failed_at:
                     try:
@@ -793,6 +1015,17 @@ class Archiver:
                         album.id, number, video,
                         minimum_duration=self.minimum_duration,
                         timeout=self.episode_timeout)
+                    twin = seen_content.duplicate_of(video)
+                    if twin is not None:
+                        # The mirror served another episode's manifest.  Failing
+                        # the episode is what gets it re-fetched; accepting the
+                        # copy would leave an album that looks complete but is
+                        # really one episode repeated.
+                        video.unlink(missing_ok=True)
+                        raise DuplicateEpisodeError(
+                            f'第 {number} 集内容与第 {twin} 集完全相同，'
+                            f'线路忽略了集数参数')
+                    seen_content.record(number, video)
                     self.state.mark_episode(album_pk, number, str(video), 'done',
                                             info.get('size', 0))
                     ensure_show_files()
@@ -871,6 +1104,160 @@ class Archiver:
                       album.id, len(failed_episodes), failed_episodes)
         return done, failed_episodes
 
+    def repair_orphaned_albums(self, *, max_episodes: int | None = None,
+                               download: bool = True) -> dict:
+        """Re-home albums whose site was removed (e.g. huangdou) to a site that
+        still has the same title; clear stale origin_site and fill missing
+        episodes from the new site while keeping already downloaded files.
+        """
+        registered = {site.name for site in self.sites}
+        cleared = self.state.clear_unregistered_origin(registered)
+        rows = self.state.albums_with_unregistered_site(registered)
+        summary = {'origin_cleared': cleared, 'matched': 0, 'unmatched': 0,
+                   'skipped': 0, 'blocked': 0, 'episodes_done': 0, 'failed': 0}
+        if not rows:
+            return summary
+        now = datetime.now(timezone.utc)
+        due_rows: list[dict] = []
+        for row in rows:
+            checked = row.get('orphan_checked_at') or ''
+            if checked:
+                try:
+                    age = (now - datetime.fromisoformat(checked)).total_seconds()
+                except ValueError:
+                    age = None
+                if age is not None and age < self.recheck_days * 86400:
+                    summary['skipped'] += 1
+                    continue
+            due_rows.append(row)
+        if not due_rows:
+            hidden = self.state.hide_unregistered_albums(registered)
+            if hidden:
+                summary['hidden'] = hidden
+                LOG.info('已隐藏 %d 部未迁移的停用站点专辑（保留媒体文件）', hidden)
+            return summary
+        LOG.info('发现已停用站点的专辑 %d 部（其中 %d 部待匹配），尝试从其它站点补全',
+                 len(rows), len(due_rows))
+        for site in self.sites:
+            if site.name in self._refreshed_sites:
+                continue
+            try:
+                site.refresh()
+                self._refreshed_sites.add(site.name)
+            except Exception as exc:
+                LOG.warning('站点 %s 线路解析失败，跳过本站点匹配: %s', site.name, exc)
+        for row in due_rows:
+            album_pk = int(row['id'])
+            title = str(row.get('title') or '').strip()
+            if not title:
+                self.state.mark_orphan_checked(album_pk)
+                summary['skipped'] += 1
+                continue
+            norm_title = _normalize_title(title)
+            max_done = self.state.album_max_done_episode(album_pk)
+            match = None
+            search_error = False
+            for site in self.sites:
+                try:
+                    refs = site.search_albums(title)
+                except Exception as exc:
+                    search_error = True
+                    LOG.warning('站点 %s 搜索 %s 失败: %s', site.name, title, exc)
+                    continue
+                for ref in refs:
+                    cand = ref.album
+                    cand_title = str((cand.title if cand else ref.title) or '').strip()
+                    if not cand_title or _normalize_title(cand_title) != norm_title:
+                        continue
+                    album = cand
+                    if album is None:
+                        category = site.categories[0]
+                        try:
+                            album = site.fetch_album(ref.id, category,
+                                                     is_origin=ref.is_origin)
+                        except Exception as exc:
+                            search_error = True
+                            LOG.warning('站点 %s 抓取详情 %s 失败: %s',
+                                        site.name, ref.id, exc)
+                            continue
+                    if _normalize_title(album.title) != norm_title:
+                        continue
+                    if max_done and album.episode_count < max_done:
+                        LOG.warning('album=%s [%s] 站点 %s 匹配到的集数(%d)少于已下载最大集(%d)，跳过',
+                                    row['data_id'], title, site.name,
+                                    album.episode_count, max_done)
+                        continue
+                    category = next((c for c in site.categories
+                                     if c.name == album.category),
+                                    site.categories[0])
+                    match = (site, album, category)
+                    break
+                if match:
+                    break
+            if not match:
+                if search_error:
+                    summary['failed'] += 1
+                    LOG.warning('album=%s [%s] 搜索其他站点时发生错误，稍后重试',
+                                row['data_id'], title)
+                    continue
+                summary['unmatched'] += 1
+                self.state.mark_orphan_checked(album_pk)
+                LOG.warning('album=%s [%s] 原站点 %s 已停用，其它站点未找到同名专辑',
+                            row['data_id'], title, row['site_name'])
+                continue
+            site, album, category = match
+            if tags_blocked(album.tags, self.blocked_tags):
+                self.state.set_album_tags(row['site_name'], row['data_id'], album.tags)
+                self.state.mark_orphan_checked(album_pk)
+                summary['blocked'] += 1
+                LOG.info('album=%s [%s] 匹配到的站点 %s 专辑标签命中屏蔽词，跳过',
+                         album.id, album.title, site.name)
+                continue
+            old_dir = row.get('directory') or ''
+            try:
+                self.state.rehome_album(
+                    album_pk, site_name=site.name, data_id=album.id,
+                    category=category.name, title=album.title,
+                    episode_count=album.episode_count, ended=album.ended,
+                    origin_site='', directory=old_dir,
+                    tags=album.tags, online_at=album.online_at,
+                    updated_at=album.updated_at)
+            except Exception as exc:
+                summary['failed'] += 1
+                self.state.mark_orphan_checked(album_pk)
+                LOG.exception('album=%s 迁移到站点 %s 失败: %s',
+                              row['data_id'], site.name, exc)
+                continue
+            album_dir = self._relocate_album_dir(album, category, album_pk, old_dir)
+            if str(album_dir) != old_dir:
+                self.state.set_album_directory(site.name, album.id, str(album_dir))
+            self.remove_display_info(row['site_name'], row['data_id'])
+            summary['matched'] += 1
+            LOG.info('album=%s [%s] 已从停用站点 %s 迁移到站点 %s（已清空原创站点值）',
+                     album.id, album.title, row['site_name'], site.name)
+            if download:
+                # A partially downloaded album should be completed even if it
+                # was never subscribed; otherwise respect the subscription flag.
+                has_done = self.state.album_done_count(album_pk) > 0
+                try:
+                    done, failed = self.download_album(
+                        site, album, album_pk, album_dir,
+                        max_episodes=max_episodes, force=has_done)
+                    self.settle_display_files(site, album, album_pk, album_dir, done)
+                    summary['episodes_done'] += done
+                    if failed:
+                        summary['failed'] += 1
+                except Exception as exc:
+                    summary['failed'] += 1
+                    LOG.exception('album=%s 补全下载失败: %s', album.id, exc)
+        hidden = self.state.hide_unregistered_albums(registered)
+        if hidden:
+            summary['hidden'] = hidden
+            LOG.info('已隐藏 %d 部未迁移的停用站点专辑（保留媒体文件，可在“仅已删除”中恢复）',
+                     hidden)
+        LOG.info('停用站点专辑修复完成: %s', summary)
+        return summary
+
     def retry_failed_albums(self, *, site_name: str | None = None,
                             data_id: int | str | None = None,
                             metadata_only: bool = False,
@@ -904,6 +1291,7 @@ class Archiver:
                 continue
             try:
                 site.refresh()
+                self._refreshed_sites.add(site.name)
             except Exception as exc:
                 LOG.exception('站点 %s 线路解析失败，跳过本站点重试: %s', site.name, exc)
                 failures += len(albums)
@@ -952,6 +1340,9 @@ class Archiver:
         # whole point is writing NFOs/covers into the media library) skip it.
         if only_id is None and not metadata_only:
             self.migrate_legacy_display_dirs()
+        self._refreshed_sites.clear()
+        if only_id is None:
+            self.state.clear_unregistered_origin({s.name for s in self.sites})
         force = only_id is not None
         if only_id is not None:
             batches = self._iter_only_id(only_id, only_site)
@@ -1009,6 +1400,12 @@ class Archiver:
                 break
         LOG.info('所有站点元数据阶段完成: 成功 %d 部，进入下载阶段 %d 部',
                  len(results), len(pending_downloads))
+        if only_id is None:
+            try:
+                self.repair_orphaned_albums(max_episodes=max_episodes,
+                                            download=not metadata_only)
+            except Exception as exc:
+                LOG.exception('修复停用站点专辑失败: %s', exc)
         if not metadata_only:
             LOG.info('下载阶段开始')
             for index, (site, album, album_pk, album_dir, result) in enumerate(pending_downloads, 1):
@@ -1126,7 +1523,7 @@ def main() -> int:
     parser.add_argument('--only-id', type=str,
                         help='站点内专辑 ID（数字、UUID 或站点内字符串 ID）')
     parser.add_argument('--only-site',
-                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub / xiangjiao）')
+                        help='与 --only-id 配合，指定专辑所属站点（如 huangguo / 51hub）')
     parser.add_argument('--max-albums', type=int)
     parser.add_argument('--max-episodes', type=int)
     parser.add_argument('--rebuild-covers', action='store_true')

@@ -34,6 +34,8 @@ class AlbumRef:
     id: int | str
     is_origin: bool | None = None
     album: Album | None = None
+    # Optional title used by search results before the detail page is fetched.
+    title: str = ''
 
 
 class EpisodeLockedError(RuntimeError):
@@ -131,3 +133,7 @@ class IAiShortVideoSite(ABC):
         download them (and to clear stale failure records for them).
         """
         return {}
+
+    def search_albums(self, keyword: str) -> list[AlbumRef]:
+        """Search the site by title keyword; adapters without search return []"""
+        return []

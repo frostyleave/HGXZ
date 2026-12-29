@@ -36,6 +36,9 @@ class StateDB:
         # request handlers); wait for a busy writer instead of failing.
         self.conn.execute('PRAGMA busy_timeout=10000')
         self._lock = threading.RLock()
+        # Site names registered in this build; rows from other (removed) sites
+        # may be adopted by a registered site with the same title.
+        self.registered_sites: set[str] | None = None
         # State tables carry a j_ prefix.  Older databases may still contain
         # albums/episodes with a different schema; they are simply ignored --
         # there is no migration.
@@ -44,7 +47,7 @@ class StateDB:
           -- Internal autoincrement key: album IDs are only unique per site,
           -- so the site's own ID lives in ``data_id``.
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          -- Site album ID: numeric on hg-* sites, UUID text on 香蕉短剧.
+          -- Site album ID: numeric on hg-* sites, text/UUID on other sites.
           -- INTEGER affinity keeps numeric IDs numeric while UUID text stays text.
           data_id INTEGER NOT NULL,
           category TEXT NOT NULL,
@@ -67,6 +70,8 @@ class StateDB:
           -- Re-download (洗版) state after an original site takes over a row
           -- from another site: 0 = none, 1 = pending reset, 2 = in progress.
           rewash INTEGER NOT NULL DEFAULT 0,
+          -- Last time an orphan-site album search was attempted.
+          orphan_checked_at TEXT NOT NULL DEFAULT '',
           last_checked_at TEXT,
           last_changed_at TEXT
         );
@@ -96,6 +101,7 @@ class StateDB:
             'tags': "TEXT NOT NULL DEFAULT ''",
             'deleted': 'INTEGER NOT NULL DEFAULT 0',
             'rewash': 'INTEGER NOT NULL DEFAULT 0',
+            'orphan_checked_at': "TEXT NOT NULL DEFAULT ''",
         }
         for column, ddl in migrations.items():
             if column not in existing:
@@ -137,7 +143,15 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount
 
-    def upsert_album(self, data_id: int, category: str, title: str,
+    def delete_episodes(self, album_pk: int) -> int:
+        """Drop only the episode rows, keep the album row; returns count."""
+        with self._lock:
+            cursor = self.conn.execute(
+                'DELETE FROM j_episodes WHERE album_id=?', (int(album_pk),))
+            self.conn.commit()
+            return cursor.rowcount
+
+    def upsert_album(self, data_id: int | str, category: str, title: str,
                      episode_count: int, ended: bool, directory: str = '',
                      *, site_name: str = '',
                      origin_site: str = '',
@@ -173,19 +187,36 @@ class StateDB:
                 return int(row['id']), directory
 
             if site_name and title:
-                other = self.conn.execute(
+                candidates = self.conn.execute(
                     'SELECT * FROM j_albums WHERE title=? AND site_name != ? '
-                    'ORDER BY id LIMIT 1', (title, site_name)).fetchone()
+                    'AND deleted=0 ORDER BY id', (title, site_name)).fetchall()
+                other = None
+                if candidates:
+                    other = next((row for row in candidates
+                                  if self._row_orphaned(row)), candidates[0])
                 if other is not None:
                     incoming_original = bool(origin_site) and origin_site == site_name
-                    if not incoming_original:
+                    other_orphaned = self._row_orphaned(other)
+                    if not incoming_original and not other_orphaned:
                         return None
                     directory = other['directory'] or directory
-                    self._update_album(other, data_id, category, title,
-                                       episode_count, ended, directory,
-                                       site_name, origin_site,
-                                       online_at, updated_at, tags_json, now,
-                                       identity_changed=True)
+                    if other_orphaned:
+                        # The old owner is no longer registered: take over the
+                        # row regardless of the origin flag, drop the stale
+                        # origin_site and keep existing episodes (fill gaps only).
+                        self._update_album(other, data_id, category, title,
+                                           episode_count, ended, directory,
+                                           site_name,
+                                           origin_site if incoming_original else '',
+                                           online_at, updated_at, tags_json, now,
+                                           identity_changed=True,
+                                           replace_origin=True, rewash_override=0)
+                    else:
+                        self._update_album(other, data_id, category, title,
+                                           episode_count, ended, directory,
+                                           site_name, origin_site,
+                                           online_at, updated_at, tags_json, now,
+                                           identity_changed=True)
                     self.conn.commit()
                     return int(other['id']), directory
 
@@ -201,11 +232,22 @@ class StateDB:
             self.conn.commit()
             return int(cursor.lastrowid), directory
 
+    def _row_orphaned(self, row: sqlite3.Row) -> bool:
+        """True when the row's site or origin site is no longer registered."""
+        registered = self.registered_sites
+        if registered is None:
+            return False
+        site = (row['site_name'] or '').strip()
+        origin = (row['origin_site'] or '').strip()
+        return site not in registered or (bool(origin) and origin not in registered)
+
     def _update_album(self, row: sqlite3.Row, data_id: int | str, category: str,
                       title: str, episode_count: int, ended: bool,
                       directory: str, site_name: str, origin_site: str,
                       online_at: str, updated_at: str, tags: str,
-                      now: str, identity_changed: bool = False) -> None:
+                      now: str, identity_changed: bool = False, *,
+                      replace_origin: bool = False,
+                      rewash_override: int | None = None) -> None:
         changed = (identity_changed
                    or row['episode_count'] != episode_count
                    or bool(row['ended']) != bool(ended)
@@ -214,7 +256,11 @@ class StateDB:
         # fallback and detail pages may not expose times/tags).
         # A takeover by the original site marks the album for re-download so
         # its videos are replaced by the original site's copies.
-        rewash = 1 if identity_changed else int(row['rewash'] or 0)
+        if rewash_override is not None:
+            rewash = rewash_override
+        else:
+            rewash = 1 if identity_changed else int(row['rewash'] or 0)
+        new_origin = origin_site if replace_origin else (origin_site or row['origin_site'])
         self.conn.execute('''
           UPDATE j_albums SET data_id=?, category=?, title=?, episode_count=?,
             ended=?, directory=?, site_name=?, origin_site=?,
@@ -222,10 +268,131 @@ class StateDB:
             last_checked_at=?, last_changed_at=?
           WHERE id=?
         ''', (data_id, category, title, episode_count, int(ended), directory,
-              site_name, origin_site or row['origin_site'],
+              site_name, new_origin,
               online_at or row['online_at'], updated_at or row['updated_at'],
               tags or row['tags'], rewash,
               now, now if changed else row['last_changed_at'], row['id']))
+
+    def clear_unregistered_origin(self, registered_sites: set[str]) -> int:
+        """Clear origin_site values that point at a site no longer registered."""
+        if not registered_sites:
+            return 0
+        placeholders = ','.join('?' for _ in registered_sites)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE j_albums SET origin_site='' WHERE origin_site <> '' "
+                f"AND origin_site NOT IN ({placeholders})",
+                sorted(registered_sites))
+            self.conn.commit()
+            return cur.rowcount
+
+    def albums_with_unregistered_site(self, registered_sites: set[str]) -> list[dict]:
+        """Album rows whose owning site is no longer registered."""
+        if not registered_sites:
+            return []
+        placeholders = ','.join('?' for _ in registered_sites)
+        with self._lock:
+            rows = self.conn.execute(
+                f'SELECT * FROM j_albums WHERE deleted=0 '
+                f'AND site_name NOT IN ({placeholders}) ORDER BY id',
+                sorted(registered_sites)).fetchall()
+            return [dict(row) for row in rows]
+
+    def hide_unregistered_albums(self, registered_sites: set[str]) -> int:
+        """Soft-delete confirmed orphan-site albums so they leave the WebUI.
+
+        Only rows whose orphan search already completed are hidden; rows whose
+        search failed due to a transient error keep waiting for a retry.
+        """
+        if not registered_sites:
+            return 0
+        placeholders = ','.join('?' for _ in registered_sites)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE j_albums SET deleted=1, subscribe=0 "
+                f"WHERE deleted=0 AND orphan_checked_at <> '' "
+                f"AND site_name NOT IN ({placeholders})",
+                sorted(registered_sites))
+            self.conn.commit()
+            return cur.rowcount
+
+    def mark_orphan_checked(self, album_pk: int) -> None:
+        """Record that an orphan-site search was attempted for this album."""
+        with self._lock:
+            self.conn.execute(
+                'UPDATE j_albums SET orphan_checked_at=? WHERE id=?',
+                (self._now(), int(album_pk)))
+            self.conn.commit()
+
+    def album_max_done_episode(self, album_pk: int) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(MAX(episode), 0) AS m FROM j_episodes "
+                "WHERE album_id=? AND status='done'",
+                (int(album_pk),)).fetchone()
+            return int(row['m'] or 0)
+
+    def rehome_album(self, album_pk: int, *, site_name: str,
+                     data_id: int | str, category: str, title: str,
+                     episode_count: int, ended: bool, origin_site: str = '',
+                     directory: str | None = None,
+                     tags: list[str] | None = None,
+                     online_at: str = '', updated_at: str = '') -> str:
+        """Move an album row to a registered site (clear stale origin site)."""
+        now = self._now()
+        tags_json = json.dumps(list(tags), ensure_ascii=False) if tags else ''
+        with self._lock:
+            row = self.conn.execute(
+                'SELECT * FROM j_albums WHERE id=?', (int(album_pk),)).fetchone()
+            if row is None:
+                raise ValueError(f'album row {album_pk} not found')
+            clash = self.conn.execute(
+                'SELECT id FROM j_albums WHERE site_name=? AND data_id=? AND id<>?',
+                (site_name, data_id, int(album_pk))).fetchone()
+            if clash is not None:
+                raise ValueError(
+                    f'target album already exists: {site_name}-{data_id} '
+                    f'(pk={clash["id"]})')
+            target_dir = row['directory'] if directory is None else directory
+            self.conn.execute('''
+              UPDATE j_albums SET site_name=?, data_id=?, category=?, title=?,
+                episode_count=?, ended=?, origin_site=?, directory=?, tags=?,
+                online_at=?, updated_at=?, rewash=0, orphan_checked_at='',
+                last_checked_at=?, last_changed_at=?
+              WHERE id=?
+            ''', (site_name, data_id, category, title, episode_count,
+                  int(ended), origin_site, target_dir, tags_json,
+                  online_at or row['online_at'], updated_at or row['updated_at'],
+                  now, now, int(album_pk)))
+            # Drop failed/locked/stale episode rows so they are retried from
+            # the new site; keep done episodes (their files stay on disk).
+            self.conn.execute(
+                "DELETE FROM j_episodes WHERE album_id=? AND status != 'done'",
+                (int(album_pk),))
+            self.conn.commit()
+            return target_dir
+
+    def rewrite_episode_paths(self, album_pk: int, old_dir: Path | str,
+                              new_dir: Path | str) -> int:
+        """Rewrite recorded episode paths after moving an album folder."""
+        old = Path(old_dir)
+        new = Path(new_dir)
+        updated = 0
+        with self._lock:
+            rows = self.conn.execute(
+                'SELECT episode, path FROM j_episodes WHERE album_id=?',
+                (int(album_pk),)).fetchall()
+            for row in rows:
+                try:
+                    rel = Path(row['path']).relative_to(old)
+                except ValueError:
+                    continue
+                self.conn.execute(
+                    'UPDATE j_episodes SET path=? WHERE album_id=? AND episode=?',
+                    (str(new / rel), int(album_pk), row['episode']))
+                updated += 1
+            self.conn.commit()
+        return updated
 
     def set_subscribe(self, site_name: str, data_id: int | str, subscribe: bool) -> bool:
         """Update the local subscription flag; False when the album is unknown."""
@@ -246,7 +413,28 @@ class StateDB:
             self.conn.commit()
             return cursor.rowcount > 0
 
-    def set_album_tags(self, site_name: str, data_id: int,
+    def mark_album_undeleted(self, site_name: str, data_id: int | str,
+                             subscribe: bool | None = None) -> bool:
+        """Undo a soft-delete: bring the row back to the WebUI/sync flows.
+
+        ``subscribe`` restores the subscription flag when given; ``None``
+        leaves it untouched (the delete flow cleared it to 0).
+        """
+        with self._lock:
+            if subscribe is None:
+                cursor = self.conn.execute(
+                    'UPDATE j_albums SET deleted=0 '
+                    'WHERE site_name=? AND data_id=?',
+                    (site_name, data_id))
+            else:
+                cursor = self.conn.execute(
+                    'UPDATE j_albums SET deleted=0, subscribe=? '
+                    'WHERE site_name=? AND data_id=?',
+                    (1 if subscribe else 0, site_name, data_id))
+            self.conn.commit()
+            return cursor.rowcount > 0
+
+    def set_album_tags(self, site_name: str, data_id: int | str,
                        tags: list[str]) -> bool:
         """Store tags for an already-known album; False when it is unknown.
 
@@ -337,6 +525,13 @@ class StateDB:
         row = self.album_row(site_name, data_id)
         return int(row['id']) if row else None
 
+    def album_done_count(self, album_pk: int) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS c FROM j_episodes WHERE album_id=? AND status='done'",
+                (int(album_pk),)).fetchone()
+            return int(row['c'] or 0)
+
     def album_is_complete(self, album_pk: int, episode_count: int) -> bool:
         with self._lock:
             rows = self.conn.execute(
@@ -398,9 +593,18 @@ class StateDB:
 
     def _album_where(self, category: str | None, status: str | None,
                      search: str | None, origin: str | None,
-                     subscribe: bool | None = None) -> tuple[str, list]:
+                     subscribe: bool | None = None,
+                     deleted: str | None = None) -> tuple[str, list]:
         """Shared WHERE clause for the WebUI album list and its count."""
-        where = ['1=1', 'a.deleted = 0']
+        where = ['1=1']
+        # ``deleted`` filter: None/'' = normal albums only (default),
+        # 'false' = normal only, 'true' = only soft-deleted, 'all' = both.
+        if (deleted or '').lower() == 'true':
+            where.append('a.deleted = 1')
+        elif (deleted or '').lower() == 'all':
+            pass
+        else:
+            where.append('a.deleted = 0')
         params: list = []
         blocked_sql, blocked_params = self._blocked_clause('a')
         where.append(blocked_sql)
@@ -436,9 +640,10 @@ class StateDB:
                    order: str = 'auto',
                    descending: bool = True,
                    limit: int | None = None,
-                   offset: int = 0) -> list[dict]:
+                   offset: int = 0,
+                   deleted: str | None = None) -> list[dict]:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe)
+                                          subscribe, deleted)
         order_sql = self._album_order(order, descending)
         query = ('SELECT a.*, COALESCE(e.done_count, 0) AS done_count, '
                  'COALESCE(e.failed_count, 0) AS failed_count'
@@ -453,16 +658,17 @@ class StateDB:
                      status: str | None = None,
                      search: str | None = None,
                      origin: str | None = None,
-                     subscribe: bool | None = None) -> int:
+                     subscribe: bool | None = None,
+                     deleted: str | None = None) -> int:
         where, params = self._album_where(category, status, search, origin,
-                                          subscribe)
+                                          subscribe, deleted)
         query = 'SELECT COUNT(*) AS c' + self._ALBUM_FROM + f' WHERE {where}'
         with self._lock:
             return self.conn.execute(query, params).fetchone()['c']
 
     def album_with_episodes(self, site_name: str, data_id: int | str) -> dict | None:
         album = self.album_row(site_name, data_id)
-        if not album or album['deleted'] or self._row_blocked(album):
+        if not album or self._row_blocked(album):
             return None
         album_pk = int(album['id'])
         with self._lock:

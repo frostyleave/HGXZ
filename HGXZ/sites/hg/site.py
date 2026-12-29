@@ -5,6 +5,7 @@ import logging
 from collections.abc import Iterator
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 
 from ...core import Album
 from ...cover import write_image
@@ -232,6 +233,46 @@ class HgPlatformSite(IAiShortVideoSite):
         else:
             LOG.warning('category=%s hit the %d-page cap, results may be incomplete',
                         category.name, self.MAX_CATEGORY_PAGES)
+
+    def search_albums(self, keyword: str) -> list[AlbumRef]:
+        """Search albums by title through the platform's JSON search API."""
+        keyword = (keyword or '').strip()
+        if not keyword:
+            return []
+        try:
+            raw = self.client.get_text('/api/search?' + urlencode({'q': keyword}))
+        except Exception as exc:
+            LOG.warning('站点=%s 搜索失败 %s: %s', self.NAME, keyword, exc)
+            return []
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(payload, dict) or payload.get('status') != 1:
+            return []
+        data = payload.get('data')
+        items = data.get('items') if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return []
+        category = self.categories[0]
+        refs: list[AlbumRef] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                album_id = int(item.get('id') or 0)
+            except (TypeError, ValueError):
+                album_id = 0
+            if not album_id:
+                continue
+            is_origin = _origin_flag(item)
+            album = None
+            if is_origin is not None:
+                album = parse_list_item(item, category.name, self.NAME,
+                                        is_origin=is_origin)
+            title = str(item.get('title') or '').strip()
+            refs.append(AlbumRef(album_id, is_origin, album, title=title))
+        return refs
 
     def fetch_album(self, album_id: int, category: Category, *,
                     is_origin: bool | None = None) -> Album:

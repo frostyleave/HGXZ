@@ -8,7 +8,7 @@ from xml.etree.ElementTree import Element, ElementTree, SubElement, indent
 
 # ``<title> [<site>-<id>]``; the site segment keeps albums from different
 # adapters apart even when their IDs collide.  Album IDs are numeric on the
-# ``hg-*`` platform and UUIDs on 香蕉短剧, so the ID part accepts both.
+# ``hg-*`` platform and string/UUID IDs on other sites, so the ID part accepts both.
 ALBUM_DIR_RE = re.compile(r'^(.*?)\s*\[([A-Za-z0-9_]+)-([A-Za-z0-9_-]+)\]$')
 
 # Default tag blocklist; config.json's ``filter.blocked_tags`` overrides it.
