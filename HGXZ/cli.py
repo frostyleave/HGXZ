@@ -170,7 +170,6 @@ class Archiver:
         self.state = StateDB(db_path, self.blocked_tags)
         self.state.registered_sites = {site.name for site in self.sites}
         self._refreshed_sites: set[str] = set()
-        self._orphan_deferred_pks: set[int] = set()
         # Display info (JSON + poster) for albums that have no media folder
         # yet lives next to the state DB instead of inside the media root, so
         # Emby never sees empty shells.
@@ -1105,162 +1104,6 @@ class Archiver:
                       album.id, len(failed_episodes), failed_episodes)
         return done, failed_episodes
 
-    def repair_orphaned_albums(self, *, max_episodes: int | None = None,
-                               download: bool = True) -> dict:
-        """Re-home albums whose site was removed (e.g. huangdou) to a site that
-        still has the same title; clear stale origin_site and fill missing
-        episodes from the new site while keeping already downloaded files.
-        """
-        registered = {site.name for site in self.sites}
-        self._orphan_deferred_pks = set()
-        cleared = self.state.clear_unregistered_origin(registered)
-        rows = self.state.albums_with_unregistered_site(registered)
-        summary = {'origin_cleared': cleared, 'matched': 0, 'unmatched': 0,
-                   'skipped': 0, 'blocked': 0, 'episodes_done': 0, 'failed': 0}
-        if not rows:
-            return summary
-        now = datetime.now(timezone.utc)
-        due_rows: list[dict] = []
-        for row in rows:
-            checked = row.get('orphan_checked_at') or ''
-            if checked:
-                try:
-                    age = (now - datetime.fromisoformat(checked)).total_seconds()
-                except ValueError:
-                    age = None
-                if age is not None and age < self.recheck_days * 86400:
-                    summary['skipped'] += 1
-                    continue
-            due_rows.append(row)
-        if not due_rows:
-            hidden = self.state.hide_unregistered_albums(registered)
-            if hidden:
-                summary['hidden'] = hidden
-                LOG.info('已隐藏 %d 部未迁移的停用站点专辑（保留媒体文件）', hidden)
-            return summary
-        LOG.info('发现已停用站点的专辑 %d 部（其中 %d 部待匹配），尝试从其它站点补全',
-                 len(rows), len(due_rows))
-        for site in self.sites:
-            if site.name in self._refreshed_sites:
-                continue
-            try:
-                site.refresh()
-                self._refreshed_sites.add(site.name)
-            except Exception as exc:
-                LOG.warning('站点 %s 线路解析失败，跳过本站点匹配: %s', site.name, exc)
-        for row in due_rows:
-            album_pk = int(row['id'])
-            title = str(row.get('title') or '').strip()
-            if not title:
-                self.state.mark_orphan_checked(album_pk)
-                summary['skipped'] += 1
-                continue
-            norm_title = _normalize_title(title)
-            max_done = self.state.album_max_done_episode(album_pk)
-            match = None
-            search_error = False
-            for site in self.sites:
-                try:
-                    refs = site.search_albums(title)
-                except Exception as exc:
-                    search_error = True
-                    LOG.warning('站点 %s 搜索 %s 失败: %s', site.name, title, exc)
-                    continue
-                for ref in refs:
-                    cand = ref.album
-                    cand_title = str((cand.title if cand else ref.title) or '').strip()
-                    if not cand_title or _normalize_title(cand_title) != norm_title:
-                        continue
-                    album = cand
-                    if album is None:
-                        category = site.categories[0]
-                        try:
-                            album = site.fetch_album(ref.id, category,
-                                                     is_origin=ref.is_origin)
-                        except Exception as exc:
-                            search_error = True
-                            LOG.warning('站点 %s 抓取详情 %s 失败: %s',
-                                        site.name, ref.id, exc)
-                            continue
-                    if _normalize_title(album.title) != norm_title:
-                        continue
-                    if max_done and album.episode_count < max_done:
-                        LOG.warning('album=%s [%s] 站点 %s 匹配到的集数(%d)少于已下载最大集(%d)，跳过',
-                                    row['data_id'], title, site.name,
-                                    album.episode_count, max_done)
-                        continue
-                    category = next((c for c in site.categories
-                                     if c.name == album.category),
-                                    site.categories[0])
-                    match = (site, album, category)
-                    break
-                if match:
-                    break
-            if not match:
-                if search_error:
-                    summary['failed'] += 1
-                    self._orphan_deferred_pks.add(album_pk)
-                    LOG.warning('album=%s [%s] 搜索其他站点时发生错误，稍后重试',
-                                row['data_id'], title)
-                    continue
-                summary['unmatched'] += 1
-                self.state.mark_orphan_checked(album_pk)
-                LOG.warning('album=%s [%s] 原站点 %s 已停用，其它站点未找到同名专辑',
-                            row['data_id'], title, row['site_name'])
-                continue
-            site, album, category = match
-            if tags_blocked(album.tags, self.blocked_tags):
-                self.state.set_album_tags(row['site_name'], row['data_id'], album.tags)
-                self.state.mark_orphan_checked(album_pk)
-                summary['blocked'] += 1
-                LOG.info('album=%s [%s] 匹配到的站点 %s 专辑标签命中屏蔽词，跳过',
-                         album.id, album.title, site.name)
-                continue
-            old_dir = row.get('directory') or ''
-            try:
-                self.state.rehome_album(
-                    album_pk, site_name=site.name, data_id=album.id,
-                    category=category.name, title=album.title,
-                    episode_count=album.episode_count, ended=album.ended,
-                    origin_site='', directory=old_dir,
-                    tags=album.tags, online_at=album.online_at,
-                    updated_at=album.updated_at)
-            except Exception as exc:
-                summary['failed'] += 1
-                self.state.mark_orphan_checked(album_pk)
-                LOG.exception('album=%s 迁移到站点 %s 失败: %s',
-                              row['data_id'], site.name, exc)
-                continue
-            album_dir = self._relocate_album_dir(album, category, album_pk, old_dir)
-            if str(album_dir) != old_dir:
-                self.state.set_album_directory(site.name, album.id, str(album_dir))
-            self.remove_display_info(row['site_name'], row['data_id'])
-            summary['matched'] += 1
-            LOG.info('album=%s [%s] 已从停用站点 %s 迁移到站点 %s（已清空原创站点值）',
-                     album.id, album.title, row['site_name'], site.name)
-            if download:
-                # A partially downloaded album should be completed even if it
-                # was never subscribed; otherwise respect the subscription flag.
-                has_done = self.state.album_done_count(album_pk) > 0
-                try:
-                    done, failed = self.download_album(
-                        site, album, album_pk, album_dir,
-                        max_episodes=max_episodes, force=has_done)
-                    self.settle_display_files(site, album, album_pk, album_dir, done)
-                    summary['episodes_done'] += done
-                    if failed:
-                        summary['failed'] += 1
-                except Exception as exc:
-                    summary['failed'] += 1
-                    LOG.exception('album=%s 补全下载失败: %s', album.id, exc)
-        hidden = self.state.hide_unregistered_albums(registered)
-        if hidden:
-            summary['hidden'] = hidden
-            LOG.info('已隐藏 %d 部未迁移的停用站点专辑（保留媒体文件，可在“仅已删除”中恢复）',
-                     hidden)
-        LOG.info('停用站点专辑修复完成: %s', summary)
-        return summary
-
     def retry_failed_albums(self, *, site_name: str | None = None,
                             data_id: int | str | None = None,
                             metadata_only: bool = False,
@@ -1336,11 +1179,10 @@ class Archiver:
         LOG.info('重试失败剧集完成: 专辑=%d 失败=%d', len(results), failures)
         return results, failures
 
-    def delete_unregistered_site_albums(self, *, exclude_pks: set[int] | None = None) -> dict:
+    def delete_unregistered_site_albums(self) -> dict:
         """Remove every album row/file whose owning site is no longer registered."""
         registered = {site.name for site in self.sites}
-        rows = self.state.albums_from_unregistered_sites(
-            registered, exclude_pks=exclude_pks)
+        rows = self.state.albums_from_unregistered_sites(registered)
         albums = episodes = directories = 0
         for row in rows:
             site_name = row['site_name']
@@ -1425,14 +1267,11 @@ class Archiver:
                 break
         LOG.info('所有站点元数据阶段完成: 成功 %d 部，进入下载阶段 %d 部',
                  len(results), len(pending_downloads))
-        repair_ok = True
         if only_id is None:
-            try:
-                self.repair_orphaned_albums(max_episodes=max_episodes,
-                                            download=not metadata_only)
-            except Exception as exc:
-                repair_ok = False
-                LOG.exception('修复停用站点专辑失败: %s', exc)
+            cleared = self.state.clear_unregistered_origin(
+                {site.name for site in self.sites})
+            if cleared:
+                LOG.info('已清空 %d 条失效的原创站点标记', cleared)
         if not metadata_only:
             LOG.info('下载阶段开始')
             for index, (site, album, album_pk, album_dir, result) in enumerate(pending_downloads, 1):
@@ -1452,11 +1291,9 @@ class Archiver:
                 if failed_episodes:
                     result['failed_episodes'] = failed_episodes
                     failures += 1
-        if (only_id is None and not metadata_only and not max_albums
-                and repair_ok):
+        if only_id is None and not metadata_only and not max_albums:
             try:
-                self.delete_unregistered_site_albums(
-                    exclude_pks=self._orphan_deferred_pks)
+                self.delete_unregistered_site_albums()
             except Exception as exc:
                 LOG.exception('清理未对接站点专辑数据失败: %s', exc)
         episodes_done = sum(r.get('episodes_done', 0) for r in results)

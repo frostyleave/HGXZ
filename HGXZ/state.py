@@ -333,57 +333,16 @@ class StateDB:
             self.conn.commit()
             return cur.rowcount
 
-    def albums_with_unregistered_site(self, registered_sites: set[str]) -> list[dict]:
-        """Album rows whose owning site is no longer registered."""
-        if not registered_sites:
-            return []
-        placeholders = ','.join('?' for _ in registered_sites)
-        with self._lock:
-            rows = self.conn.execute(
-                f'SELECT * FROM j_albums WHERE deleted=0 '
-                f'AND site_name NOT IN ({placeholders}) ORDER BY id',
-                sorted(registered_sites)).fetchall()
-            return [dict(row) for row in rows]
-
-    def albums_from_unregistered_sites(self, registered_sites: set[str],
-                                       exclude_pks: set[int] | None = None) -> list[dict]:
+    def albums_from_unregistered_sites(self, registered_sites: set[str]) -> list[dict]:
         """Every album row (deleted included) whose owning site is not registered."""
         if not registered_sites:
             return []
         placeholders = ','.join('?' for _ in registered_sites)
-        exclude = {int(pk) for pk in (exclude_pks or ())}
         with self._lock:
             rows = self.conn.execute(
                 f'SELECT * FROM j_albums WHERE site_name NOT IN ({placeholders}) '
                 f'ORDER BY id', sorted(registered_sites)).fetchall()
-            return [dict(row) for row in rows
-                    if int(row['id']) not in exclude]
-
-    def hide_unregistered_albums(self, registered_sites: set[str]) -> int:
-        """Soft-delete confirmed orphan-site albums so they leave the WebUI.
-
-        Only rows whose orphan search already completed are hidden; rows whose
-        search failed due to a transient error keep waiting for a retry.
-        """
-        if not registered_sites:
-            return 0
-        placeholders = ','.join('?' for _ in registered_sites)
-        with self._lock:
-            cur = self.conn.execute(
-                f"UPDATE j_albums SET deleted=1, subscribe=0 "
-                f"WHERE deleted=0 AND orphan_checked_at <> '' "
-                f"AND site_name NOT IN ({placeholders})",
-                sorted(registered_sites))
-            self.conn.commit()
-            return cur.rowcount
-
-    def mark_orphan_checked(self, album_pk: int) -> None:
-        """Record that an orphan-site search was attempted for this album."""
-        with self._lock:
-            self.conn.execute(
-                'UPDATE j_albums SET orphan_checked_at=? WHERE id=?',
-                (self._now(), int(album_pk)))
-            self.conn.commit()
+            return [dict(row) for row in rows]
 
     def album_max_done_episode(self, album_pk: int) -> int:
         with self._lock:
@@ -392,46 +351,6 @@ class StateDB:
                 "WHERE album_id=? AND status='done'",
                 (int(album_pk),)).fetchone()
             return int(row['m'] or 0)
-
-    def rehome_album(self, album_pk: int, *, site_name: str,
-                     data_id: int | str, category: str, title: str,
-                     episode_count: int, ended: bool, origin_site: str = '',
-                     directory: str | None = None,
-                     tags: list[str] | None = None,
-                     online_at: str = '', updated_at: str = '') -> str:
-        """Move an album row to a registered site (clear stale origin site)."""
-        now = self._now()
-        tags_json = json.dumps(list(tags), ensure_ascii=False) if tags else ''
-        with self._lock:
-            row = self.conn.execute(
-                'SELECT * FROM j_albums WHERE id=?', (int(album_pk),)).fetchone()
-            if row is None:
-                raise ValueError(f'album row {album_pk} not found')
-            clash = self.conn.execute(
-                'SELECT id FROM j_albums WHERE site_name=? AND data_id=? AND id<>?',
-                (site_name, data_id, int(album_pk))).fetchone()
-            if clash is not None:
-                raise ValueError(
-                    f'target album already exists: {site_name}-{data_id} '
-                    f'(pk={clash["id"]})')
-            target_dir = row['directory'] if directory is None else directory
-            self.conn.execute('''
-              UPDATE j_albums SET site_name=?, data_id=?, category=?, title=?,
-                episode_count=?, ended=?, origin_site=?, directory=?, tags=?,
-                online_at=?, updated_at=?, rewash=0, orphan_checked_at='',
-                last_checked_at=?, last_changed_at=?
-              WHERE id=?
-            ''', (site_name, data_id, category, title, episode_count,
-                  int(ended), origin_site, target_dir, tags_json,
-                  online_at or row['online_at'], updated_at or row['updated_at'],
-                  now, now, int(album_pk)))
-            # Drop failed/locked/stale episode rows so they are retried from
-            # the new site; keep done episodes (their files stay on disk).
-            self.conn.execute(
-                "DELETE FROM j_episodes WHERE album_id=? AND status != 'done'",
-                (int(album_pk),))
-            self.conn.commit()
-            return target_dir
 
     def rewrite_episode_paths(self, album_pk: int, old_dir: Path | str,
                               new_dir: Path | str) -> int:
