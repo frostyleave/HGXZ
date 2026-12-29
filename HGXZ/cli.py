@@ -170,6 +170,7 @@ class Archiver:
         self.state = StateDB(db_path, self.blocked_tags)
         self.state.registered_sites = {site.name for site in self.sites}
         self._refreshed_sites: set[str] = set()
+        self._orphan_deferred_pks: set[int] = set()
         # Display info (JSON + poster) for albums that have no media folder
         # yet lives next to the state DB instead of inside the media root, so
         # Emby never sees empty shells.
@@ -448,7 +449,7 @@ class Archiver:
             online_at=album.online_at, updated_at=album.updated_at,
             tags=album.tags)
         if resolved is None:
-            LOG.info('album=%s [%s] 与其他站点同名且非本站原创，站点 %s 不更新',
+            LOG.info('album=%s [%s] 与其他站点同名且非本站原创、更新进度未超过已有记录，站点 %s 不更新',
                      album.id, album.title, site.name)
             return {'album_id': album.id, 'skipped': True,
                     'reason': 'duplicate_title'}, None, None
@@ -1111,6 +1112,7 @@ class Archiver:
         episodes from the new site while keeping already downloaded files.
         """
         registered = {site.name for site in self.sites}
+        self._orphan_deferred_pks = set()
         cleared = self.state.clear_unregistered_origin(registered)
         rows = self.state.albums_with_unregistered_site(registered)
         summary = {'origin_cleared': cleared, 'matched': 0, 'unmatched': 0,
@@ -1197,6 +1199,7 @@ class Archiver:
             if not match:
                 if search_error:
                     summary['failed'] += 1
+                    self._orphan_deferred_pks.add(album_pk)
                     LOG.warning('album=%s [%s] 搜索其他站点时发生错误，稍后重试',
                                 row['data_id'], title)
                     continue
@@ -1333,6 +1336,27 @@ class Archiver:
         LOG.info('重试失败剧集完成: 专辑=%d 失败=%d', len(results), failures)
         return results, failures
 
+    def delete_unregistered_site_albums(self, *, exclude_pks: set[int] | None = None) -> dict:
+        """Remove every album row/file whose owning site is no longer registered."""
+        registered = {site.name for site in self.sites}
+        rows = self.state.albums_from_unregistered_sites(
+            registered, exclude_pks=exclude_pks)
+        albums = episodes = directories = 0
+        for row in rows:
+            site_name = row['site_name']
+            data_id = row['data_id']
+            directories += self._remove_album_files(
+                site_name, data_id, row.get('directory') or '')
+            episodes += self.state.delete_album(int(row['id']))
+            albums += 1
+            LOG.info('已删除未对接站点专辑数据: %s-%s [%s]',
+                     site_name, data_id, row['title'])
+        if albums:
+            LOG.info('未对接站点专辑数据清理完成: 专辑=%d 剧集=%d 目录=%d',
+                     albums, episodes, directories)
+        return {'albums': albums, 'episodes': episodes,
+                'directories': directories}
+
     def scan(self, *, metadata_only=False, only_id=None, only_site=None,
              max_albums=None, max_episodes=None):
         # First compatibility pass for pre-sidecar layouts (cheap check when
@@ -1341,8 +1365,9 @@ class Archiver:
         if only_id is None and not metadata_only:
             self.migrate_legacy_display_dirs()
         self._refreshed_sites.clear()
-        if only_id is None:
-            self.state.clear_unregistered_origin({s.name for s in self.sites})
+        registered = {site.name for site in self.sites}
+        LOG.info('当前对接站点 %d 个: %s', len(registered),
+                 ', '.join(sorted(registered)))
         force = only_id is not None
         if only_id is not None:
             batches = self._iter_only_id(only_id, only_site)
@@ -1400,11 +1425,13 @@ class Archiver:
                 break
         LOG.info('所有站点元数据阶段完成: 成功 %d 部，进入下载阶段 %d 部',
                  len(results), len(pending_downloads))
+        repair_ok = True
         if only_id is None:
             try:
                 self.repair_orphaned_albums(max_episodes=max_episodes,
                                             download=not metadata_only)
             except Exception as exc:
+                repair_ok = False
                 LOG.exception('修复停用站点专辑失败: %s', exc)
         if not metadata_only:
             LOG.info('下载阶段开始')
@@ -1425,6 +1452,13 @@ class Archiver:
                 if failed_episodes:
                     result['failed_episodes'] = failed_episodes
                     failures += 1
+        if (only_id is None and not metadata_only and not max_albums
+                and repair_ok):
+            try:
+                self.delete_unregistered_site_albums(
+                    exclude_pks=self._orphan_deferred_pks)
+            except Exception as exc:
+                LOG.exception('清理未对接站点专辑数据失败: %s', exc)
         episodes_done = sum(r.get('episodes_done', 0) for r in results)
         LOG.info('sync finished synced=%d failures=%d skipped=%d episodes=%d',
                  len(results), failures, skipped_complete, episodes_done)

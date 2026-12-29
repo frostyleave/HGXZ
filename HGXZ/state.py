@@ -205,29 +205,58 @@ class StateDB:
                                   if self._row_orphaned(row)), candidates[0])
                 if other is not None:
                     incoming_original = bool(origin_site) and origin_site == site_name
-                    other_orphaned = self._row_orphaned(other)
-                    if not incoming_original and not other_orphaned:
-                        return None
+                    registered = self.registered_sites
+                    other_site = (other['site_name'] or '').strip()
+                    other_origin = (other['origin_site'] or '').strip()
+                    site_gone = (registered is not None
+                                 and other_site not in registered)
+                    origin_gone = (registered is not None and bool(other_origin)
+                                   and other_origin not in registered)
+                    other_is_registered_original = (
+                        bool(other_origin)
+                        and (registered is None or other_origin in registered))
                     directory = other['directory'] or directory
-                    if other_orphaned:
-                        # The old owner is no longer registered: take over the
-                        # row regardless of the origin flag, drop the stale
-                        # origin_site and keep existing episodes (fill gaps only).
+
+                    def progress_greater() -> bool:
+                        return int(episode_count or 0) > int(other['episode_count'] or 0)
+
+                    def replace_row(new_origin: str, *, rewash: int | None) -> tuple[int, str]:
                         self._update_album(other, data_id, category, title,
                                            episode_count, ended, directory,
-                                           site_name,
-                                           origin_site if incoming_original else '',
+                                           site_name, new_origin,
                                            online_at, updated_at, tags_json, now,
                                            identity_changed=True,
-                                           replace_origin=True, rewash_override=0)
-                    else:
-                        self._update_album(other, data_id, category, title,
-                                           episode_count, ended, directory,
-                                           site_name, origin_site,
-                                           online_at, updated_at, tags_json, now,
-                                           identity_changed=True)
-                    self.conn.commit()
-                    return int(other['id']), directory
+                                           replace_origin=True,
+                                           rewash_override=rewash)
+                        self.conn.commit()
+                        return int(other['id']), directory
+
+                    if origin_gone:
+                        # The album's original site no longer exists: overwrite
+                        # with the current site's data and clear the origin flag.
+                        return replace_row(
+                            origin_site if incoming_original else '',
+                            rewash=0 if not incoming_original else None)
+                    if incoming_original:
+                        # Current site's original takes the row over; keep its
+                        # existing episodes and mark it for re-download.
+                        return replace_row(origin_site,
+                                           rewash=0 if site_gone else None)
+                    if other_is_registered_original:
+                        # Never let a non-original mirror overwrite another
+                        # registered site's original album.
+                        return None
+                    if site_gone:
+                        # Old owner is gone but this is non-original data:
+                        # replace only when progress is greater, clear origin.
+                        if not progress_greater():
+                            return None
+                        return replace_row('', rewash=0)
+                    # Both sides are non-original: replace only when the current
+                    # site has more episodes.
+                    if not progress_greater():
+                        return None
+                    return replace_row('', rewash=0)
 
             cursor = self.conn.execute('''
               INSERT INTO j_albums(data_id,category,title,episode_count,ended,
@@ -240,6 +269,14 @@ class StateDB:
                   now, now))
             self.conn.commit()
             return int(cursor.lastrowid), directory
+
+    def _sanitize_origin(self, origin_site: str) -> str:
+        """Drop an origin marker pointing at a site that is not registered."""
+        origin = (origin_site or '').strip()
+        registered = self.registered_sites
+        if origin and registered is not None and origin not in registered:
+            return ''
+        return origin
 
     def _row_orphaned(self, row: sqlite3.Row) -> bool:
         """True when the row's site or origin site is no longer registered."""
@@ -269,7 +306,8 @@ class StateDB:
             rewash = rewash_override
         else:
             rewash = 1 if identity_changed else int(row['rewash'] or 0)
-        new_origin = origin_site if replace_origin else (origin_site or row['origin_site'])
+        new_origin = self._sanitize_origin(
+            origin_site if replace_origin else (origin_site or row['origin_site']))
         self.conn.execute('''
           UPDATE j_albums SET data_id=?, category=?, title=?, episode_count=?,
             ended=?, directory=?, site_name=?, origin_site=?,
@@ -306,6 +344,20 @@ class StateDB:
                 f'AND site_name NOT IN ({placeholders}) ORDER BY id',
                 sorted(registered_sites)).fetchall()
             return [dict(row) for row in rows]
+
+    def albums_from_unregistered_sites(self, registered_sites: set[str],
+                                       exclude_pks: set[int] | None = None) -> list[dict]:
+        """Every album row (deleted included) whose owning site is not registered."""
+        if not registered_sites:
+            return []
+        placeholders = ','.join('?' for _ in registered_sites)
+        exclude = {int(pk) for pk in (exclude_pks or ())}
+        with self._lock:
+            rows = self.conn.execute(
+                f'SELECT * FROM j_albums WHERE site_name NOT IN ({placeholders}) '
+                f'ORDER BY id', sorted(registered_sites)).fetchall()
+            return [dict(row) for row in rows
+                    if int(row['id']) not in exclude]
 
     def hide_unregistered_albums(self, registered_sites: set[str]) -> int:
         """Soft-delete confirmed orphan-site albums so they leave the WebUI.
