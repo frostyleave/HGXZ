@@ -120,6 +120,15 @@ class StateDB:
                               for _ in self.blocked_tags)
         return clause or '1=1', [f'%{tag}%' for tag in self.blocked_tags]
 
+    def _registered_sites_clause(self, alias: str = '') -> tuple[str, list[str]]:
+        """SQL fragment limiting rows to currently registered sites."""
+        sites = self.registered_sites
+        if not sites:
+            return '', []
+        prefix = f'{alias}.' if alias else ''
+        placeholders = ','.join('?' for _ in sites)
+        return f'{prefix}site_name IN ({placeholders})', sorted(sites)
+
     def _row_blocked(self, row: sqlite3.Row) -> bool:
         raw = row['tags'] or ''
         return any(tag in raw for tag in self.blocked_tags)
@@ -607,6 +616,10 @@ class StateDB:
             where.append('a.deleted = 0')
         params: list = []
         blocked_sql, blocked_params = self._blocked_clause('a')
+        site_sql, site_params = self._registered_sites_clause('a')
+        if site_sql:
+            blocked_sql += f' AND {site_sql}'
+            blocked_params += site_params
         where.append(blocked_sql)
         params.extend(blocked_params)
         if category:
@@ -667,6 +680,8 @@ class StateDB:
             return self.conn.execute(query, params).fetchone()['c']
 
     def album_with_episodes(self, site_name: str, data_id: int | str) -> dict | None:
+        if self.registered_sites and site_name not in self.registered_sites:
+            return None
         album = self.album_row(site_name, data_id)
         if not album or self._row_blocked(album):
             return None
@@ -688,6 +703,14 @@ class StateDB:
     def dashboard_stats(self) -> dict:
         blocked, blocked_params = self._blocked_clause()
         blocked_a, blocked_a_params = self._blocked_clause('a')
+        site_sql, site_params = self._registered_sites_clause()
+        site_sql_a, site_params_a = self._registered_sites_clause('a')
+        if site_sql:
+            blocked += f' AND {site_sql}'
+            blocked_params += site_params
+        if site_sql_a:
+            blocked_a += f' AND {site_sql_a}'
+            blocked_a_params += site_params_a
         with self._lock:
             albums = self.conn.execute(
                 f'SELECT COUNT(*) AS c FROM j_albums WHERE {blocked} '
@@ -778,6 +801,10 @@ class StateDB:
             params.append(data_id)
         where = ' AND '.join(clauses)
         blocked_sql, blocked_params = self._blocked_clause('a')
+        site_sql, site_params = self._registered_sites_clause('a')
+        if site_sql:
+            blocked_sql += f' AND {site_sql}'
+            blocked_params += site_params
         params += blocked_params
         query = f'''
           SELECT a.*, (
