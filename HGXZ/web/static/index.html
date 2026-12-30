@@ -201,6 +201,7 @@ button{font-family:inherit}
 .kv dt{color:var(--text3);white-space:nowrap}
 .kv dd{color:var(--text2);overflow-wrap:anywhere}
 /* ---------- Detail page ---------- */
+.ep-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
 .ep-scroll{height:min(60vh,520px);overflow-y:auto;overscroll-behavior:contain;
   padding-right:6px}
 .ep-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-top:6px}
@@ -208,6 +209,10 @@ button{font-family:inherit}
   background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-sm);
   font-size:.82em;min-width:0}
 .ep:hover{border-color:var(--border);background:var(--card2)}
+.ep.selectable{cursor:pointer}
+.ep.selected{border-color:var(--accent);background:var(--card2)}
+.ep-check{display:flex;align-items:center;gap:8px;min-width:0}
+.ep-select{accent-color:var(--accent);width:15px;height:15px;flex:none;cursor:pointer}
 .ep-num{font-weight:600;flex:none}
 .ep-time{font-size:.85em;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
@@ -409,6 +414,7 @@ function albumPath(a){
   return '/api/albums/' + encodeURIComponent(a.site_name) + '/' + encodeURIComponent(a.data_id);
 }
 let allLogs = [], albumCache = [], albumPage = 1, sortDesc = true;
+let selectedEpisodes = new Set();
 const ALBUM_PAGE_SIZE = 40;
 
 /* ---------------- helpers ---------------- */
@@ -774,10 +780,12 @@ window.addEventListener('popstate', () => {
             {fromHistory: true, scrollY: state.scrollY});
 });
 
-async function loadDetail(site, albumId){
+async function loadDetail(site, albumId, preserve){
   const req = ++detailSeq;
   const box = document.getElementById('album-detail');
-  box.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
+  const prevScroll = preserve ? (document.querySelector('#album-detail .ep-scroll')?.scrollTop || 0) : 0;
+  if (!preserve) selectedEpisodes = new Set();
+  if (!preserve) box.innerHTML = '<div class="empty"><span class="spinner"></span> 加载中…</div>';
 
   try {
     const a = await api('/api/albums/' + encodeURIComponent(site) + '/' + encodeURIComponent(albumId));
@@ -793,6 +801,11 @@ async function loadDetail(site, albumId){
     const epMap = {};
     episodes.forEach(e => { epMap[e.episode] = e; });
 
+    const selectable = !a.deleted;
+    if (!selectable) selectedEpisodes = new Set();
+    for (const n of Array.from(selectedEpisodes)) {
+      if (n > total) selectedEpisodes.delete(n);
+    }
     let epHtml = '';
     for (let i = 1; i <= total; i++) {
       const e = epMap[i];
@@ -801,13 +814,21 @@ async function loadDetail(site, albumId){
                 : status === 'locked' ? 'tag-mute' : 'tag-ongoing';
       const label = status === 'done' ? '已下载' : status === 'failed' ? '失败'
                   : status === 'locked' ? '需购买' : '等待';
-      epHtml += `<div class="ep">
-        <span class="ep-num">第 ${i} 集</span>
+      const tag = selectable ? 'label' : 'div';
+      const checked = selectable && selectedEpisodes.has(i);
+      const check = selectable
+        ? `<input type="checkbox" class="ep-select" data-ep="${i}"${checked ? ' checked' : ''}
+                onchange="onEpisodeSelectChange(this)">` : '';
+      epHtml += `<${tag} class="ep${selectable ? ' selectable' : ''}${checked ? ' selected' : ''}">
+        <span class="ep-check">
+          ${check}
+          <span class="ep-num">第 ${i} 集</span>
+        </span>
         <span style="display:flex;gap:8px;align-items:center;min-width:0">
           <span class="ep-time">${esc(relTime(e && e.updated_at))}</span>
           <span class="tag ${cls}">${label}</span>
         </span>
-      </div>`;
+      </${tag}>`;
     }
 
     box.innerHTML = `
@@ -855,8 +876,21 @@ async function loadDetail(site, albumId){
         </div>
       </div>
       <div class="section-title">剧集明细</div>
-      <div class="card"><div class="card-body"><div class="ep-scroll"><div class="ep-grid">${epHtml}</div></div></div></div>
+      <div class="card"><div class="card-body">
+        ${selectable ? `<div class="ep-toolbar">
+          <button class="btn btn-ghost btn-sm" id="btn-select-all" type="button"
+                  onclick="toggleSelectAllEpisodes()">全选</button>
+          <button class="btn btn-primary btn-sm" id="btn-redownload" type="button"
+                  disabled onclick="redownloadSelected()">重新下载选中集</button>
+        </div>` : ''}
+        <div class="ep-scroll"><div class="ep-grid">${epHtml}</div></div>
+      </div></div>
     `;
+    if (preserve) {
+      const scrollBox = box.querySelector('.ep-scroll');
+      if (scrollBox) scrollBox.scrollTop = prevScroll;
+      updateRedownloadButton();
+    }
   } catch(e) {
     if (req !== detailSeq) return;
     box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
@@ -986,6 +1020,57 @@ async function undeleteAlbum(el, resubscribe){
     el.disabled = false;
   }
 }
+/* ---------------- episode re-download ---------------- */
+function onEpisodeSelectChange(el){
+  const n = Number(el.dataset.ep);
+  if (el.checked) selectedEpisodes.add(n); else selectedEpisodes.delete(n);
+  const row = el.closest('.ep');
+  if (row) row.classList.toggle('selected', el.checked);
+  updateRedownloadButton();
+}
+function updateRedownloadButton(){
+  const btn = document.getElementById('btn-redownload');
+  if (!btn || btn.dataset.busy === '1') return;
+  const count = selectedEpisodes.size;
+  btn.disabled = count === 0;
+  btn.textContent = count ? `重新下载选中集（${count}）` : '重新下载选中集';
+  const all = document.querySelectorAll('.ep-select');
+  const selAll = document.getElementById('btn-select-all');
+  if (selAll) selAll.textContent = all.length && count === all.length ? '取消全选' : '全选';
+}
+function toggleSelectAllEpisodes(){
+  const boxes = Array.from(document.querySelectorAll('.ep-select'));
+  if (!boxes.length) return;
+  const allChecked = boxes.every(b => b.checked);
+  boxes.forEach(b => {
+    b.checked = !allChecked;
+    const n = Number(b.dataset.ep);
+    if (b.checked) selectedEpisodes.add(n); else selectedEpisodes.delete(n);
+    const row = b.closest('.ep');
+    if (row) row.classList.toggle('selected', b.checked);
+  });
+  updateRedownloadButton();
+}
+async function redownloadSelected(){
+  if (currentAlbum === null || !selectedEpisodes.size) return;
+  const site = currentAlbum.site, id = currentAlbum.id;
+  const eps = Array.from(selectedEpisodes).sort((a, b) => a - b);
+  if (!confirm(`重新下载第 ${eps.join('、')} 集？已有视频文件会被覆盖。`)) return;
+  const btn = document.getElementById('btn-redownload');
+  if (btn) btn.dataset.busy = '1';
+  try {
+    const query = eps.map(n => 'episodes=' + n).join('&');
+    await api(`/api/albums/${encodeURIComponent(site)}/${encodeURIComponent(id)}/redownload?${query}`,
+              {method: 'POST'});
+    toast(`已开始重新下载 ${eps.length} 集`);
+    updateSync({running: true, last_sync: null, last_error: null});
+    if (btn) { btn.disabled = true; btn.textContent = '下载中…'; }
+  } catch(e) {
+    if (btn) delete btn.dataset.busy;
+    toast('启动失败：' + e.message, true);
+  }
+}
+
 function showRetryResult(r){
   if (r.status === 'started') {
     toast(`已开始重试 ${r.albums} 部专辑（${r.failed_episodes} 集失败剧集）`);
@@ -1115,6 +1200,17 @@ setInterval(async () => {
       const onDash = document.getElementById('page-dashboard').classList.contains('active');
       if (onAlbums && currentAlbum === null) loadAlbums();
       if (onDash) loadDashboard();
+    }
+    if (!s.running && currentAlbum !== null &&
+        document.getElementById('page-detail').classList.contains('active')) {
+      const btn = document.getElementById('btn-redownload');
+      // Refresh the detail when a sync ends, or when a re-download request
+      // finished before the next poll observed the running state.
+      if (wasRunning || (btn && btn.dataset.busy === '1')) {
+        // Preserve the episode selection and list scroll position across the
+        // background refresh.
+        loadDetail(currentAlbum.site, currentAlbum.id, true);
+      }
     }
     wasRunning = !!s.running;
   } catch(e) {}

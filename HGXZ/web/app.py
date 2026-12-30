@@ -187,6 +187,45 @@ def create_app() -> FastAPI:
             or _poster_sidecar_ok(site_name, data_id))
         return result
 
+    @app.post('/api/albums/{site_name}/{data_id}/redownload')
+    async def redownload_episodes(site_name: str, data_id: str,
+                                  episodes: list[int] = Query(...)):
+        """Queue a re-download of the selected episodes.
+
+        Explicit user action: bypasses the subscription check and failure
+        cooldown and runs even in metadata-only mode.  Each episode's existing
+        file is replaced only after the new download validates.
+        """
+        if not _state_db or not _archiver_ref:
+            return JSONResponse({'error': 'not ready'}, 503)
+        data_id = normalize_data_id(data_id)
+        row = _state_db.album_row(site_name, data_id)
+        if not row or row['deleted']:
+            return JSONResponse({'error': 'not found'}, 404)
+        cleaned = sorted({int(n) for n in episodes if int(n) > 0})
+        if not cleaned:
+            return JSONResponse({'error': '未选择集数'}, 400)
+        archiver = _archiver_ref[0]
+        registered = {site.name for site in archiver.sites}
+        if row['site_name'] not in registered:
+            return JSONResponse({'error': '专辑所属站点未注册'}, 409)
+        origin = (row['origin_site'] or '').strip()
+        if origin and origin != row['site_name']:
+            return JSONResponse({'error': '专辑归属其他站点，无法下载'}, 409)
+        episode_count = int(row['episode_count'] or 0)
+        invalid = [n for n in cleaned if n > episode_count]
+        if invalid:
+            return JSONResponse(
+                {'error': f'集数超出范围（共 {episode_count} 集）'}, 400)
+
+        def work():
+            archiver.redownload_episodes(site_name, data_id, cleaned)
+
+        if not _start_background('redownload-episodes', work):
+            return JSONResponse({'error': '同步正在进行中'}, 409)
+        return {'status': 'started', 'site_name': site_name,
+                'data_id': data_id, 'episodes': cleaned}
+
     @app.post('/api/albums/{site_name}/{data_id}/delete')
     async def delete_album(site_name: str, data_id: str):
         """Soft-delete one album: remove its media files, keep the DB record.

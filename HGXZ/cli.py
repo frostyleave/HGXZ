@@ -831,7 +831,9 @@ class Archiver:
     def download_album(self, site: IAiShortVideoSite, album: Album,
                        album_pk: int, album_dir: Path, *,
                        max_episodes: int | None = None,
-                       force: bool = False) -> tuple[int, list[int]]:
+                       force: bool = False,
+                       redownload_episodes: set[int] | None = None
+                       ) -> tuple[int, list[int]]:
         """Phase 2: download missing episodes for one album.
 
         Runs only after every site has finished its metadata phase, so the
@@ -840,6 +842,12 @@ class Archiver:
         is False) only download subscribed albums; a manually triggered single
         album (``--only-id`` / WebUI 单专辑) bypasses the subscription check.
 
+        ``redownload_episodes`` (a set of episode numbers) rewrites just those
+        episodes: existing files are replaced by fresh downloads instead of
+        being adopted, and the rewash state is left untouched.  Episode-level
+        replacement only happens once the new file has been validated, so a
+        failed attempt keeps the old video in place.
+
         ``tvshow.nfo``, the poster and episode NFOs are produced here and only
         once the album actually holds content (a video downloaded or an
         existing valid file adopted).  Albums that end this run without any
@@ -847,6 +855,8 @@ class Archiver:
         data to the sidecar via :meth:`settle_display_files`.
         """
         limit = album.episode_count if max_episodes is None else min(album.episode_count, max_episodes)
+        redo_mode = redownload_episodes is not None
+        redo_targets = set(redownload_episodes or ())
         if not self._download_allowed(site, album_pk):
             LOG.info('album=%s [%s] 归属站点不是 %s，仅更新元数据，不下载',
                      album.id, album.title, site.name)
@@ -862,7 +872,9 @@ class Archiver:
         # the first actual download pass reset old episodes to ``stale`` so
         # they are re-downloaded from the owning site and overwrite the old
         # files; later passes keep going until every episode is replaced.
-        rewash_state = int(row['rewash'] or 0) if row else 0
+        # A targeted re-download is a standalone action and never starts or
+        # advances a wash.
+        rewash_state = 0 if redo_mode else (int(row['rewash'] or 0) if row else 0)
         rewash = rewash_state > 0
         if rewash_state == 1:
             stale = self.state.begin_rewash(album_pk)
@@ -874,7 +886,13 @@ class Archiver:
         season_dir = album_dir / 'Season 01'
         done = 0
         failed_episodes: list[int] = []
-        pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album_pk, n)]
+        if redo_mode:
+            pending = sorted(n for n in redo_targets if 1 <= n <= limit)
+            LOG.info('album=%s [%s] 指定重新下载 %d 集: %s',
+                     album.id, album.title, len(pending),
+                     _format_episode_ranges(pending))
+        else:
+            pending = [n for n in range(1, limit + 1) if not self.state.episode_done(album_pk, n)]
         if pending:
             LOG.info('album=%s [%s] 开始下载: 待下载 %d/%d 集',
                      album.id, album.title, len(pending), limit)
@@ -912,7 +930,16 @@ class Archiver:
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
-            if self.state.episode_done(album_pk, number):
+            redo_episode = redo_mode and number in redo_targets
+            if redo_mode and not redo_episode:
+                # Only the chosen episodes are re-fetched, but the other
+                # episodes' files still count for duplicate detection.
+                if self.state.episode_done(album_pk, number):
+                    recorded = self._recorded_video_path(album_pk, number)
+                    if recorded is not None:
+                        seen_content.record(number, recorded)
+                continue
+            if not redo_episode and self.state.episode_done(album_pk, number):
                 # The file was downloaded under an older title, so its name no
                 # longer matches the one derived from the current title; keep
                 # the sidecar next to the video it actually describes.
@@ -954,11 +981,12 @@ class Archiver:
             existing = self._find_episode_video(season_dir, number)
             if existing is None and video.exists():
                 existing = video
-            # While washing, an existing file is the old site's copy: keep it
-            # until the new download succeeds, then replace/remove it instead
-            # of adopting it as already downloaded.
-            old_file = existing if rewash else None
-            if existing is not None and not rewash:
+            # While washing (or re-downloading a targeted episode), an
+            # existing file is the old copy: keep it until the new download
+            # succeeds, then replace/remove it instead of adopting it as
+            # already downloaded.
+            old_file = existing if (rewash or redo_episode) else None
+            if existing is not None and not rewash and not redo_episode:
                 LOG.info('album=%s ep=%s 发现已有文件，校验中: %s',
                          album.id, number, existing.name)
                 try:
@@ -990,6 +1018,11 @@ class Archiver:
                     LOG.warning('album=%s ep=%s 已有文件探测失败，将重新下载: %s',
                                 album.id, number, exc)
             if number in locked_reasons:
+                if redo_episode and existing is not None and existing.exists():
+                    LOG.warning('album=%s ep=%s 需购买/登录，保留原文件: %s',
+                                album.id, number, existing.name)
+                    failed_episodes.append(number)
+                    continue
                 self.state.mark_episode(album_pk, number, str(video), 'locked')
                 locked_episodes.append(number)
                 continue
@@ -1009,22 +1042,31 @@ class Archiver:
             last = None
             succeeded = False
             locked = False
+            # In redo mode the new video lands beside the existing file first:
+            # only a validated, non-duplicate download may replace it, so a
+            # failed or duplicate attempt never destroys the old episode.
+            download_path = (video.with_name(video.name + '.new')
+                             if redo_episode else video)
+            if redo_episode:
+                download_path.unlink(missing_ok=True)
             for attempt in range(1, self.retries + 1):
                 try:
                     info = site.download_episode(
-                        album.id, number, video,
+                        album.id, number, download_path,
                         minimum_duration=self.minimum_duration,
                         timeout=self.episode_timeout)
-                    twin = seen_content.duplicate_of(video)
+                    twin = seen_content.duplicate_of(download_path)
                     if twin is not None:
                         # The mirror served another episode's manifest.  Failing
                         # the episode is what gets it re-fetched; accepting the
                         # copy would leave an album that looks complete but is
                         # really one episode repeated.
-                        video.unlink(missing_ok=True)
+                        download_path.unlink(missing_ok=True)
                         raise DuplicateEpisodeError(
                             f'第 {number} 集内容与第 {twin} 集完全相同，'
                             f'线路忽略了集数参数')
+                    if redo_episode:
+                        os.replace(download_path, video)
                     seen_content.record(number, video)
                     self.state.mark_episode(album_pk, number, str(video), 'done',
                                             info.get('size', 0))
@@ -1036,8 +1078,9 @@ class Archiver:
                         try:
                             old_file.unlink()
                             old_file.with_suffix('.nfo').unlink(missing_ok=True)
-                            LOG.info('album=%s ep=%s 洗版已移除旧文件: %s',
-                                     album.id, number, old_file.name)
+                            LOG.info('album=%s ep=%s %s: %s', album.id, number,
+                                     '洗版已移除旧文件' if rewash else '重新下载已移除旧文件',
+                                     old_file.name)
                         except OSError as exc:
                             LOG.warning('album=%s ep=%s 旧文件移除失败: %s',
                                         album.id, number, exc)
@@ -1072,15 +1115,36 @@ class Archiver:
                         LOG.info('album=%s ep=%s 将在 %d 秒后重试 (%d/%d)',
                                  album.id, number, delay, attempt + 1, self.retries)
                         time.sleep(delay)
+            if redo_episode:
+                download_path.unlink(missing_ok=True)
             if locked:
+                if redo_episode and existing is not None and existing.exists():
+                    LOG.warning('album=%s ep=%s 需购买/登录，保留原文件: %s',
+                                album.id, number, existing.name)
+                    failed_episodes.append(number)
+                    continue
                 self.state.mark_episode(album_pk, number, str(video), 'locked')
                 locked_episodes.append(number)
                 continue
             if not succeeded:
-                # Recorded even for permanent failures so the cooldown applies,
-                # the WebUI shows the episode as failed, and later syncs do not
-                # keep hammering a withdrawn episode.
-                self.state.mark_episode(album_pk, number, str(video), 'failed')
+                if redo_episode and existing is not None and existing.exists():
+                    # A failed replacement leaves the old video untouched, so
+                    # keep it registered under its previous status (``stale``
+                    # for a pending wash must stay stale).
+                    prior = self.state.episode_row(album_pk, number)
+                    prior_status = (prior['status'] if prior is not None
+                                    and prior['status'] in ('done', 'stale')
+                                    else 'done')
+                    self.state.mark_episode(album_pk, number, str(existing),
+                                            prior_status,
+                                            existing.stat().st_size)
+                    LOG.warning('album=%s ep=%s 重新下载失败，保留原文件: %s',
+                                album.id, number, existing.name)
+                else:
+                    # Recorded even for permanent failures so the cooldown applies,
+                    # the WebUI shows the episode as failed, and later syncs do not
+                    # keep hammering a withdrawn episode.
+                    self.state.mark_episode(album_pk, number, str(video), 'failed')
                 failed_episodes.append(number)
                 LOG.error('album=%s ep=%s giving up after %s attempt(s): %s',
                           album.id, number, attempt, last)
@@ -1097,7 +1161,7 @@ class Archiver:
         if rewash and self.state.album_is_complete(album_pk, album.episode_count):
             self.state.clear_rewash(album_pk)
             LOG.info('album=%s [%s] 洗版完成', album.id, album.title)
-        if pending and done == limit:
+        if not redo_mode and pending and done == limit:
             LOG.info('album=%s [%s] 全部 %d 集已下载完毕', album.id, album.title, limit)
         if failed_episodes:
             LOG.error('album=%s finished with %d failed episodes: %s',
@@ -1178,6 +1242,52 @@ class Archiver:
                     failures += 1
         LOG.info('重试失败剧集完成: 专辑=%d 失败=%d', len(results), failures)
         return results, failures
+
+    def redownload_episodes(self, site_name: str, data_id: int | str,
+                            episodes: list[int]) -> dict:
+        """Re-download the chosen episodes of one album, replacing existing files.
+
+        Manual WebUI action: bypasses the subscription check and the failure
+        cooldown, and downloads even in metadata-only mode because downloading
+        is the explicit intent.  Existing files are only replaced once a new
+        video passes validation, so a failed attempt keeps the old file.
+        """
+        targets = sorted({int(n) for n in episodes if int(n) > 0})
+        if not targets:
+            raise ValueError('未指定有效的集数')
+        row = self.state.album_row(site_name, data_id)
+        if row is None or int(row['deleted'] or 0):
+            raise LookupError('专辑不存在或已删除')
+        site = next((s for s in self.sites if s.name == site_name), None)
+        if site is None:
+            raise LookupError(f'站点 {site_name} 未注册')
+        category = next((c for c in site.categories
+                         if c.name == row['category']), site.categories[0])
+        LOG.info('指定集重下: 站点=%s album=%s [%s] 集=%s',
+                 site.name, data_id, row['title'],
+                 _format_episode_ranges(targets))
+        try:
+            site.refresh()
+            self._refreshed_sites.add(site.name)
+        except Exception as exc:
+            LOG.warning('站点 %s 线路解析失败，使用现有线路: %s', site.name, exc)
+        result, album, album_pk = self.sync_album_metadata(site, data_id, category)
+        if album is None or album_pk is None:
+            raise RuntimeError('专辑元数据解析失败')
+        if not self._download_allowed(site, album_pk):
+            raise RuntimeError(f'专辑归属站点不是 {site.name}，无法下载')
+        valid = [n for n in targets if 1 <= n <= album.episode_count]
+        if not valid:
+            raise ValueError(f'集数超出范围（共 {album.episode_count} 集）')
+        album_dir = Path(result['directory'])
+        done, failed = self.download_album(
+            site, album, album_pk, album_dir,
+            force=True, redownload_episodes=set(valid))
+        self.settle_display_files(site, album, album_pk, album_dir, done)
+        LOG.info('指定集重下完成: album=%s 成功 %d 集，失败 %s',
+                 album.id, done, failed or '无')
+        return {'site_name': site_name, 'data_id': data_id,
+                'episodes': valid, 'downloaded': done, 'failed': failed}
 
     def delete_unregistered_site_albums(self) -> dict:
         """Remove every album row/file whose owning site is no longer registered."""
